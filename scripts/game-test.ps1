@@ -35,6 +35,8 @@
               the engine's effect table, one map per 96.
     themes    (only when asked for) a plain custom map on each of the 17
               retail themes, each of which must load and play.
+    campaign  a two-map campaign: an exit opened by an event, a video skipped, a win, then the main menu
+    startmenu START GAME offers MACHINE HUNTER and CUSTOM; CUSTOM lists campaigns and starts one
     menu      goes through the main menu to MAPS with more than eight maps
               installed, pages on, and starts the first map of page two.
 
@@ -55,11 +57,11 @@
   is all but themes.
 #>
 param(
-    [string[]]$Only = @('main', 'second', 'custom', 'friends', 'fight', 'battle', 'doors', 'triggers', 'pause', 'controls', 'disabled', 'menu'),
+    [string[]]$Only = @('main', 'second', 'custom', 'friends', 'fight', 'battle', 'doors', 'events', 'borrow', 'campaign', 'pause', 'controls', 'disabled', 'startmenu', 'menu'),
     [ValidateSet("", "east", "west", "north", "south")]
     [string]$RampDirection = "",
     [string]$DoorProject = "",
-    [int]$Timeout = 240
+    [int]$Timeout = 420
 )
 
 $ErrorActionPreference = 'Stop'
@@ -275,7 +277,10 @@ Copy-Item (Join-Path $stage 'maps\fight.mhproject') (Join-Path $modDir 'maps') -
 Copy-Item (Join-Path $stage 'maps\battle.mhproject') (Join-Path $modDir 'maps') -Force
 Copy-Item (Join-Path $stage 'maps\doors.mhproject') (Join-Path $modDir 'maps') -Force
 Copy-Item (Join-Path $stage 'maps\props.mhproject') (Join-Path $modDir 'maps') -Force
-Copy-Item (Join-Path $stage 'maps\triggers.mhproject') (Join-Path $modDir 'maps') -Force
+Copy-Item (Join-Path $stage 'maps\events.mhproject') (Join-Path $modDir 'maps') -Force
+Copy-Item (Join-Path $stage 'maps\borrow.mhproject') (Join-Path $modDir 'maps') -Force
+Remove-Item (Join-Path $modDir 'campaigns') -Recurse -Force -ErrorAction SilentlyContinue
+Copy-Item (Join-Path $stage 'campaigns') $modDir -Recurse -Force
 if ($DoorProject) { Copy-Item (Join-Path $stage 'maps\user-door.mhproject') (Join-Path $modDir 'maps') -Force }
 
 try {
@@ -356,11 +361,25 @@ try {
         try { Serve $process 'doors' } finally { Stop-Game $process 'doors' }
     }
 
-    if ($Only -contains 'triggers') {
-        Write-Host 'triggers run: a pad that breaks, retiles, plays an effect and reveals a robot' -ForegroundColor Cyan
-        Set-Content (Join-Path $modDir 'phase.txt') 'triggers' -Encoding ascii
-        $process = Start-Game 'mods\game-checks\maps\triggers.mhproject'
-        try { Serve $process 'triggers' } finally { Stop-Game $process 'triggers' }
+    if ($Only -contains 'events') {
+        Write-Host 'events run: a cell that breaks, retiles, opens, reveals; a kill that wins' -ForegroundColor Cyan
+        Set-Content (Join-Path $modDir 'phase.txt') 'events' -Encoding ascii
+        $process = Start-Game 'mods\game-checks\maps\events.mhproject'
+        try { Serve $process 'events' } finally { Stop-Game $process 'events' }
+    }
+
+    if ($Only -contains 'borrow') {
+        Write-Host 'borrow run: a MILIT3 tile, prop and tank in a MARS map' -ForegroundColor Cyan
+        Set-Content (Join-Path $modDir 'phase.txt') 'borrow' -Encoding ascii
+        $process = Start-Game 'mods\game-checks\maps\borrow.mhproject'
+        try { Serve $process 'borrow' } finally { Stop-Game $process 'borrow' }
+    }
+
+    if ($Only -contains 'campaign') {
+        Write-Host 'campaign run: two maps in a row, then the main menu' -ForegroundColor Cyan
+        Set-Content (Join-Path $modDir 'phase.txt') 'campaign' -Encoding ascii
+        $process = Start-Game 'mods\game-checks\campaigns\checks\campaign.json'
+        try { Serve $process 'campaign' } finally { Stop-Game $process 'campaign' }
     }
 
     if ($Only -contains 'pause') {
@@ -444,6 +463,37 @@ try {
         $process = Start-Game $null
         try { Serve $process 'disabled' } finally { Stop-Game $process 'disabled' }
         [IO.File]::WriteAllText($settings, $testSettings)
+    }
+
+    if ($Only -contains 'startmenu') {
+        Write-Host 'startmenu run: START GAME offers the game and custom campaigns' -ForegroundColor Cyan
+        Set-Content (Join-Path $modDir 'phase.txt') 'startmenu' -Encoding ascii
+        foreach ($pick in @('custom', 'retail')) {
+            $process = Start-Game $null
+            try {
+                # MH_SKIP_LAUNCHER confirms the launcher dialog; the first Enter is for the main menu.
+                if (!(Wait-Log 'native MAPS row prepared' 40)) { Write-Result 'FAIL START GAME menu | the main menu did not appear'; continue }
+                Start-Sleep -Seconds 3
+                Press $process @(13)                       # START GAME, highlighted first
+                Start-Sleep -Seconds 3
+                Shot $process "startmenu-$pick-choice"
+                if ($pick -eq 'retail') {
+                    Press $process @(13)                   # MACHINE HUNTER
+                    Start-Sleep -Seconds 6
+                    Shot $process 'startmenu-retail-briefing'
+                    $armed = Wait-Log 'validated and armed' 2
+                    Write-Result ("{0} MACHINE HUNTER starts the game's own campaign, no custom map | see startmenu-retail-briefing.png" -f $(if ($armed) { 'FAIL' } else { 'PASS' }))
+                } else {
+                    Press $process @(40); Start-Sleep -Milliseconds 300
+                    Press $process @(13)                   # CUSTOM
+                    Start-Sleep -Seconds 3
+                    Shot $process 'startmenu-custom-list'
+                    Press $process @(13)                   # the first campaign
+                    $started = Wait-Log 'MH Campaign: started' 15
+                    Write-Result ("{0} CUSTOM lists campaigns and starts one | {1}" -f $(if ($started) { 'PASS' } else { 'FAIL' }), $(if ($started) { 'started' } else { 'nothing started' }))
+                }
+            } finally { Stop-Game $process "startmenu-$pick" }
+        }
     }
 
     if ($Only -contains 'menu') {

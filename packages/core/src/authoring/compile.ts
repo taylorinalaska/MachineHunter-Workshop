@@ -26,6 +26,7 @@ import {
 } from '../map/model.ts';
 import { writeLmp, writeMap } from '../map/write.ts';
 import { type CellDiagonal, type CellSpec, type CellWall, type TileMask, composeDefinition, maskKey, maskKeeps, mergeDefinitions, overlayDefinition, specKey } from './compose.ts';
+import { type CellRef, EVENT_COUNTERS, doorChannels, doorGate, isLockedDoor } from './events.ts';
 import { PROP_FACE_WARNING, PROP_MAX_VERTICES, PROP_STEP_UNITS, PROP_STEPS, buildPropDefinition, type PropModel, createPropModel } from './prop-model.ts';
 import { EFFECT_ID_COUNT, MAX_FRIENDS, MAX_EFFECT_EMITTERS, MAX_EFFECT_PARTICLES, CUSTOM_HEALTH_MAX, CUSTOM_PERCENT_MAX, CUSTOM_PERCENT_MIN, blockWidth, type CellBehaviorSpec, type TriggerFaces, wallKey, MAX_CUSTOM_ANIMATIONS, MAX_CUSTOM_TYPES, type MapProject, withLayerConnections, PATH_ZONE, type ProjectLayer, type Wall, isDiagonalWall, DOOR_STEPS, type DoorStyle, KEY_PICKUP_TYPES, KEY_COUNT, SWITCH_CHANNEL_FIRST, SWITCH_CHANNEL_LAST } from './project.ts';
 
@@ -69,17 +70,51 @@ export interface CompiledEffect {
   z: number;
 }
 
-/** What a trigger does, resolved for the runtime. Cells are layer cells; effect points are in map units within the area. */
-export type CompiledTriggerAction =
-  | { kind: 'break'; group: number; layer: number; x: number; y: number }
-  | { kind: 'cell'; group: number; layer: number; x: number; y: number; definition: number }
-  | { kind: 'effect'; group: number; x: number; y: number; z: number; effect: number }
-  | { kind: 'reveal'; group: number; layer: number; x: number; y: number; type: number };
+/** An entity events refer to, by where it stands and what it is: the runtime finds its map object so. */
+export interface CompiledEntityRef {
+  group: number;
+  layer: number;
+  /** 1/256 cell, within the layer. */
+  x: number;
+  y: number;
+  type: number;
+}
 
-export interface CompiledTrigger {
-  channel: number;
-  once: boolean;
-  actions: CompiledTriggerAction[];
+/** Events, resolved for the runtime: events are referred to by their index, times are in milliseconds. */
+export type CompiledWhen =
+  | { kind: 'start' }
+  | { kind: 'time'; ms: number }
+  | { kind: 'enter' | 'destroyed'; group: number; layer: number; cells: CellRef[] }
+  | { kind: 'killed' | 'collected'; targets: CompiledEntityRef[]; all: boolean }
+  | { kind: 'event'; event: number };
+
+export type CompiledCondition = { kind: 'key'; key: number; has: boolean } | { kind: 'ran'; event: number; has: boolean } | { kind: 'counter'; counter: number; op: 'atLeast' | 'atMost' | 'exactly'; value: number };
+
+export type CompiledAction =
+  | { kind: 'doors'; group: number; layer: number; doors: { x: number; y: number; channel: number }[] }
+  | { kind: 'break'; group: number; layer: number; cells: CellRef[] }
+  | { kind: 'cells'; group: number; layer: number; cells: { x: number; y: number; definition: number }[] }
+  | { kind: 'effect'; group: number; x: number; y: number; z: number; effect: number }
+  | { kind: 'reveal'; targets: CompiledEntityRef[] }
+  | { kind: 'sound'; retail: number | null; sound: number | null }
+  | { kind: 'message'; text: string; ms: number }
+  | { kind: 'key'; key: number; give: boolean }
+  | { kind: 'counter'; counter: number; add: number }
+  | { kind: 'wait'; ms: number }
+  | { kind: 'event'; event: number; op: 'run' | 'enable' | 'disable' }
+  | { kind: 'countdown'; ms: number; label: string; event: number }
+  | { kind: 'stopCountdown' }
+  | { kind: 'exit' }
+  | { kind: 'win' }
+  | { kind: 'lose' };
+
+export interface CompiledEvent {
+  name: string;
+  enabled: boolean;
+  repeat: boolean;
+  when: CompiledWhen[];
+  conditions: CompiledCondition[];
+  actions: CompiledAction[];
 }
 
 /** One of the map's own sounds, to be played at a place by the runtime. */
@@ -108,8 +143,8 @@ export interface CompiledMap {
   effects: CompiledEffect[];
   /** Friendly characters; these are ordinary map objects the runtime also looks after. */
   friends: CompiledFriend[];
-  /** What trigger pads do, run by the runtime. */
-  triggers: CompiledTrigger[];
+  /** The map's events, run by the runtime. */
+  events: CompiledEvent[];
   issues: Issue[];
   stats: { definitions: number; objects: number; tiles: number; generatedTiles: number; mapBytes: number; lmpBytes: number };
 }
@@ -415,6 +450,8 @@ export class ProjectComposer {
   private readonly bank: CompileTileBank;
   private readonly cache = new Map<string, number>();
   private readonly libraryCount: number;
+  /** The game's lock for each door that events open. */
+  private readonly channels: Map<string, number>;
 
   constructor(
     private readonly project: MapProject,
@@ -422,6 +459,7 @@ export class ProjectComposer {
   ) {
     this.definitions = project.definitions.slice();
     this.libraryCount = project.definitions.length;
+    this.channels = doorChannels(project);
     this.bank = new CompileTileBank(project.tiles, options.opaqueZeroIndex ?? 255, options.preview ? Infinity : MAX_TILES);
     // Props modeled in the Workshop are rebuilt here so their textures can be baked to scale.
     for (const model of project.models) {
@@ -435,6 +473,15 @@ export class ProjectComposer {
   }
   get generatedTiles(): number {
     return this.bank.generated;
+  }
+
+  /** Where a layer of the project is. */
+  private locate(layer: ProjectLayer): { group: number; layer: number } | null {
+    for (let g = 0; g < this.project.groups.length; g++) {
+      const l = this.project.groups[g].layers.indexOf(layer);
+      if (l >= 0) return { group: g, layer: l };
+    }
+    return null;
   }
 
   /** The ID of definition `id` with tile `tile` on `faces` (added once). */
@@ -483,8 +530,8 @@ export class ProjectComposer {
     const surface = layer.surfaces.get(index) ?? null;
     if (surface?.kind !== 'block' || blockWidth(surface) !== 1 || layer.behaviors.has(index)) return surface;
     const area = this.project.groups.find((g) => g.layers.includes(source));
-    const dynamic = (l: ProjectLayer, i: number) => l.behaviors.has(i) || this.project.triggers.some((t) => t.actions.some((a) =>
-      a.kind !== 'effect' && a.kind !== 'reveal' && this.project.groups[a.group]?.layers[a.layer] === (l === layer ? source : l) && a.x === i % l.width && a.y === Math.floor(i / l.width)));
+    const dynamic = (l: ProjectLayer, i: number) => l.behaviors.has(i) || this.project.events.some((e) => e.actions.some((a) =>
+      (a.kind === 'break' || a.kind === 'retexture') && this.project.groups[a.group]?.layers[a.layer] === (l === layer ? source : l) && a.cells.some((c) => c.x === i % l.width && c.y === Math.floor(i / l.width))));
     const opaque = (l: ProjectLayer, x: number, y: number, height: number) => {
       if (x < 0 || y < 0 || x >= l.width || y >= l.height) return false;
       const i = y * l.width + x, s = l.surfaces.get(i);
@@ -557,12 +604,14 @@ export class ProjectComposer {
         // Shots from robots count too; the effect plays at the cell's center, as most retail breakables do.
         id = this.intern(`${key}@${JSON.stringify(behavior)}`, () => ({ ...definitions[baseId], meta: withDestructible(definitions[baseId].meta, { replaceWith, toughness: behavior.toughness, effect: behavior.effect, centerEffect: true }) }));
       } else if (behavior?.kind === 'door') {
+        const where = this.locate(layer);
+        const lock = where ? doorGate(this.channels, where.group, where.layer, index % layer.width, Math.floor(index / layer.width), behavior.lock) : behavior.lock;
         // A door on an empty cell opens onto ground with nothing drawn: no floor of its own.
         if (!id) {
           key = 'ground';
           id = this.intern(key, () => ({ ...emptyDefinition(), meta: makeMeta(FLAG_GROUND) }));
         }
-        id = this.composeDoor(id, key, behavior, pairs.get(index) ?? 0);
+        id = this.composeDoor(id, key, { ...behavior, lock }, pairs.get(index) ?? 0);
       } else if (behavior) {
         const baseId = id;
         id = this.intern(`${key}@${JSON.stringify(behavior)}`, () => ({ ...definitions[baseId], meta: applyBehavior(definitions[baseId].meta, behavior) }));
@@ -587,6 +636,78 @@ export class ProjectComposer {
     }
     return cells;
   }
+}
+
+/** The map's events for the runtime: references resolved to indexes, places to what the runtime needs. */
+function compileEvents(project: MapProject, map: GameMap, composer: ProjectComposer): CompiledEvent[] {
+  const index = new Map(project.events.map((e, i) => [e.id, i]));
+  const channels = doorChannels(project);
+  const refs = (group: number, layer: number, ids: number[]): CompiledEntityRef[] => {
+    const entities = project.groups[group]?.layers[layer]?.entities ?? [];
+    return ids.flatMap((id) => {
+      const e = entities.find((x) => x.id === id);
+      return e ? [{ group, layer, x: e.x, y: e.y, type: e.type }] : [];
+    });
+  };
+  const inLayer = (group: number, layer: number, cells: CellRef[]) => {
+    const l = project.groups[group]?.layers[layer];
+    return l ? cells.filter((c) => c.x >= 0 && c.y >= 0 && c.x < l.width && c.y < l.height) : [];
+  };
+  const ms = (seconds: number) => Math.max(0, Math.round(seconds * 1000));
+  return project.events.map((e) => ({
+    name: e.name,
+    enabled: e.enabled,
+    repeat: e.repeat,
+    when: e.when.flatMap((w): CompiledWhen[] => {
+      if (w.kind === 'start') return [w];
+      if (w.kind === 'time') return [{ kind: 'time', ms: ms(w.seconds) }];
+      if (w.kind === 'enter' || w.kind === 'destroyed') return [{ kind: w.kind, group: w.group, layer: w.layer, cells: inLayer(w.group, w.layer, w.cells) }];
+      if (w.kind === 'killed' || w.kind === 'collected') return [{ kind: w.kind, targets: refs(w.group, w.layer, w.entities), all: w.all }];
+      const target = index.get(w.event);
+      return target === undefined ? [] : [{ kind: 'event', event: target }];
+    }),
+    conditions: e.conditions.flatMap((c): CompiledCondition[] => {
+      if (c.kind !== 'ran') return [c];
+      const target = index.get(c.event);
+      return target === undefined ? [] : [{ kind: 'ran', event: target, has: c.has }];
+    }),
+    actions: e.actions.flatMap((a): CompiledAction[] => {
+      switch (a.kind) {
+        case 'doors':
+          return [{ kind: 'doors', group: a.group, layer: a.layer, doors: inLayer(a.group, a.layer, a.cells).map((c) => {
+            const l = project.groups[a.group].layers[a.layer];
+            const b = l.behaviors.get(c.y * l.width + c.x);
+            return { x: c.x, y: c.y, channel: b?.kind === 'door' ? doorGate(channels, a.group, a.layer, c.x, c.y, b.lock) : 0 };
+          }) }];
+        case 'break':
+          return [{ kind: 'break', group: a.group, layer: a.layer, cells: inLayer(a.group, a.layer, a.cells) }];
+        case 'retexture': {
+          const l = project.groups[a.group]?.layers[a.layer];
+          const cells = map.groups[a.group]?.layers[a.layer]?.cells;
+          if (!l || !cells) return [];
+          return [{ kind: 'cells', group: a.group, layer: a.layer, cells: inLayer(a.group, a.layer, a.cells).map((c) => ({ x: c.x, y: c.y, definition: composer.retextured(cells[c.y * l.width + c.x] & DEFINITION_MASK, a.tile, a.faces) })) }];
+        }
+        case 'effect': {
+          const l = project.groups[a.group]?.layers[a.layer];
+          return l ? [{ kind: 'effect', group: a.group, x: l.originX * 256 + a.x, y: l.originY * 256 + a.y, z: a.layer * 256, effect: a.effect }] : [];
+        }
+        case 'reveal':
+          return [{ kind: 'reveal', targets: refs(a.group, a.layer, a.entities) }];
+        case 'message':
+          return [{ kind: 'message', text: a.text, ms: ms(a.seconds) }];
+        case 'wait':
+          return [{ kind: 'wait', ms: ms(a.seconds) }];
+        case 'event': {
+          const target = index.get(a.event);
+          return target === undefined ? [] : [{ kind: 'event', event: target, op: a.op }];
+        }
+        case 'countdown':
+          return [{ kind: 'countdown', ms: ms(a.seconds), label: a.label, event: a.event === null ? -1 : (index.get(a.event) ?? -1) }];
+        default:
+          return [a];
+      }
+    }),
+  }));
 }
 
 function composeProject(project: MapProject, options: CompileOptions, issues: Issue[]) {
@@ -622,25 +743,71 @@ function composeProject(project: MapProject, options: CompileOptions, issues: Is
     });
     map.groups.push({ layers });
   });
-  // Triggers: cells to change get their changed definition now, while definitions can still be added.
-  const triggers: CompiledTrigger[] = project.triggers.map((t) => ({
-    channel: t.channel,
-    once: t.once,
-    actions: t.actions.flatMap((a): CompiledTriggerAction[] => {
-      const layer = project.groups[a.group]?.layers[a.layer];
-      const cells = map.groups[a.group]?.layers[a.layer]?.cells;
-      if (!layer || !cells) return [];
-      if (a.kind === 'break') return [{ kind: 'break', group: a.group, layer: a.layer, x: a.x, y: a.y }];
-      if (a.kind === 'retexture') {
-        const definition = composer.retextured(cells[a.y * layer.width + a.x] & DEFINITION_MASK, a.tile, a.faces);
-        return [{ kind: 'cell', group: a.group, layer: a.layer, x: a.x, y: a.y, definition }];
+  // Events: cells to change get their changed definitions now, while definitions can still be added.
+  const events = compileEvents(project, map, composer);
+  return { map, composer, sounds, effects, friends, events };
+}
+
+/** Events: what they refer to must exist, and each must be able to run. */
+function validateEvents(project: MapProject, add: (level: IssueLevel, message: string, at?: Issue['at']) => void): void {
+  const ids = new Set(project.events.map((e) => e.id));
+  // Events another event runs or enables do not need a trigger of their own.
+  const started = new Set(project.events.flatMap((e) => e.actions.flatMap((a) => (a.kind === 'event' && a.op !== 'disable' ? [a.event] : a.kind === 'countdown' && a.event !== null ? [a.event] : []))));
+  for (const e of project.events) {
+    const label = `The event "${e.name || 'unnamed'}"`;
+    const layerOf = (p: { group: number; layer: number }) => project.groups[p.group]?.layers[p.layer];
+    const cellAt = (p: { group: number; layer: number }, c: CellRef) => ({ group: p.group, layer: p.layer, x: c.x, y: c.y });
+    if (!e.when.length && !started.has(e.id)) add('warning', `${label} has nothing that makes it run.`);
+    for (const w of e.when) {
+      if (w.kind === 'event' && !ids.has(w.event)) add('error', `${label} waits for an event that is not in the map.`);
+      if ((w.kind === 'enter' || w.kind === 'destroyed') && !w.cells.length) add('warning', `${label} watches no cells yet.`);
+      if ((w.kind === 'killed' || w.kind === 'collected') && !w.entities.length) add('warning', `${label} watches no entities yet.`);
+      if ('group' in w && !layerOf(w)) add('error', `${label} watches a layer that is not in the map.`);
+      if (w.kind === 'killed' || w.kind === 'collected') {
+        const missing = w.entities.filter((id) => !layerOf(w)?.entities.some((x) => x.id === id));
+        if (missing.length) add('error', `${label} watches ${missing.length === 1 ? 'an entity' : 'entities'} no longer in the map.`);
       }
-      if (a.kind === 'effect') return [{ kind: 'effect', group: a.group, x: layer.originX * 256 + a.x, y: layer.originY * 256 + a.y, z: a.layer * 256, effect: a.effect }];
-      const e = layer.entities.find((x) => x.id === a.entity);
-      return e ? [{ kind: 'reveal', group: a.group, layer: a.layer, x: e.x, y: e.y, type: e.type }] : [];
-    }),
-  }));
-  return { map, composer, sounds, effects, friends, triggers };
+      if (w.kind === 'destroyed') {
+        const l = layerOf(w);
+        for (const c of w.cells) if (l && l.behaviors.get(c.y * l.width + c.x)?.kind !== 'breakable' && !l.overlays.get(c.y * l.width + c.x)?.breakable) add('warning', `${label} waits for a cell to be destroyed that is not breakable.`, cellAt(w, c));
+      }
+    }
+    for (const c of e.conditions) {
+      if (c.kind === 'ran' && !ids.has(c.event)) add('error', `${label} checks an event that is not in the map.`);
+      if (c.kind === 'key' && (c.key < 1 || c.key > KEY_COUNT)) add('error', `${label} checks a key the game does not have.`);
+      if (c.kind === 'counter' && (c.counter < 0 || c.counter >= EVENT_COUNTERS)) add('error', `${label} checks a counter the game does not have.`);
+    }
+    for (const a of e.actions) {
+      if ('group' in a && !layerOf(a)) {
+        add('error', `${label} acts on a layer that is not in the map.`);
+        continue;
+      }
+      if (a.kind === 'doors' || a.kind === 'break' || a.kind === 'retexture') {
+        if (!a.cells.length) add('warning', `${label} has a "${a.kind === 'doors' ? 'Open doors' : a.kind === 'break' ? 'Break' : 'Retexture'}" with no cells yet.`);
+        const l = layerOf(a)!;
+        for (const c of a.cells) {
+          const b = l.behaviors.get(c.y * l.width + c.x);
+          if (a.kind === 'doors' && b?.kind !== 'door') add('warning', `${label} opens a door where there is none.`, cellAt(a, c));
+          if (a.kind === 'break' && b?.kind !== 'breakable' && !l.overlays.get(c.y * l.width + c.x)?.breakable) add('warning', `${label} breaks a cell that is not breakable, so nothing happens there.`, cellAt(a, c));
+        }
+      }
+      if (a.kind === 'effect' && !project.effects.some((f) => f.id === a.effect)) add('error', `${label} plays an effect that is not in the map.`);
+      if (a.kind === 'sound' && a.sound !== null && !project.sounds.some((x) => x.id === a.sound)) add('error', `${label} plays a sound that is not in the map.`);
+      if (a.kind === 'sound' && a.sound === null && a.retail === null) add('warning', `${label} plays no sound yet.`);
+      if (a.kind === 'reveal') {
+        const l = layerOf(a)!;
+        if (!a.entities.length) add('warning', `${label} reveals no entities yet.`);
+        for (const id of a.entities) {
+          const x = l.entities.find((n) => n.id === id);
+          if (!x) add('error', `${label} reveals an entity that is no longer in the map.`);
+          else if (!x.disabled) add('warning', `${label} reveals an entity that is already there: set it to start disabled.`, { group: a.group, layer: a.layer, x: x.x >> 8, y: x.y >> 8 });
+        }
+      }
+      if ((a.kind === 'event' && !ids.has(a.event)) || (a.kind === 'countdown' && a.event !== null && !ids.has(a.event))) add('error', `${label} refers to an event that is not in the map.`);
+      if (a.kind === 'key' && (a.key < 1 || a.key > KEY_COUNT)) add('error', `${label} gives a key the game does not have.`);
+      if (a.kind === 'counter' && (a.counter < 0 || a.counter >= EVENT_COUNTERS)) add('error', `${label} changes a counter the game does not have.`);
+    }
+  }
 }
 
 function validateCustomTypes(project: MapProject, options: CompileOptions, add: (level: IssueLevel, message: string) => void): void {
@@ -672,6 +839,15 @@ function validateCustomTypes(project: MapProject, options: CompileOptions, add: 
       slots.add(t.sprite.slot);
     }
   }
+  const borrowed = new Map<number, string>();
+  for (const b of project.borrowedSprites) {
+    const other = borrowed.get(b.slot);
+    if (other && other !== b.source) add('error', `Sprites ${b.source} and ${other} both need sprite slot ${b.slot}; remove the entities of one of them.`);
+    if (slots.has(b.slot)) add('error', `Sprites ${b.source} need sprite slot ${b.slot}, which a custom enemy replaces.`);
+    borrowed.set(b.slot, b.source);
+  }
+  if (project.soundSet.length > 255 || project.soundSet.some((id) => !Number.isInteger(id) || id < 1 || id > 1023)) add('error', 'The sound set has a sound the game does not have.');
+  if (slots.size + borrowed.size > 64) add('error', `The map replaces ${slots.size + borrowed.size} sprite slots; the game takes at most 64.`);
 }
 
 /** Problems that can be found without compiling. Cheap enough to run on every edit. */
@@ -697,10 +873,9 @@ export function validateProject(project: MapProject, options: CompileOptions = {
   let friendCount = 0;
 
   let exits = 0;
-  /** Doors locked to a switch or a key, and the switches in the map, for the checks after the loop. */
-  const doorLocks = new Map<number, Issue['at']>();
+  /** Doors locked until an event opens them (by cell), and doors that need a key, for the checks after the loop. */
+  const doorLocks = new Map<string, Issue['at']>();
   const keyLocks = new Map<number, Issue['at']>();
-  const switches = new Set<number>();
   project.groups.forEach((group, g) => {
     if (!group.layers.length) add('error', `Area "${group.name}" has no layers.`);
     group.layers.forEach((layer, l) => {
@@ -763,13 +938,9 @@ export function validateProject(project: MapProject, options: CompileOptions = {
         if (b.kind === 'door') {
           const under = layer.surfaces.get(index)?.kind;
           if (under === 'block' || under === 'ramp' || under === 'landing') add('error', `A door cannot stand on a ${under === 'block' ? 'block' : 'ramp'}.`, where(x, y));
-          if (!Number.isInteger(b.lock) || b.lock < 0 || b.lock > SWITCH_CHANNEL_LAST) add('error', 'A door has a lock the game does not have.', where(x, y));
-          else if (b.lock >= SWITCH_CHANNEL_FIRST) doorLocks.set(b.lock, where(x, y));
+          if (!Number.isInteger(b.lock) || b.lock < 0) add('error', 'A door has a lock the game does not have.', where(x, y));
+          else if (isLockedDoor(b.lock)) doorLocks.set(`${g}:${l}:${x}:${y}`, where(x, y));
           else if (b.lock >= 1) keyLocks.set(b.lock, where(x, y));
-        }
-        if (b.kind === 'switch') {
-          if (!Number.isInteger(b.channel) || b.channel < SWITCH_CHANNEL_FIRST || b.channel > SWITCH_CHANNEL_LAST) add('error', 'A switch has a channel the game does not have.', where(x, y));
-          switches.add(b.channel);
         }
         if (b.kind !== 'teleporter') continue;
         const target = project.groups[b.group]?.layers[b.layer];
@@ -779,7 +950,8 @@ export function validateProject(project: MapProject, options: CompileOptions = {
     });
   });
 
-  for (const [lock, at] of doorLocks) if (!switches.has(lock)) add('warning', 'A door opens with a switch, but no switch in the map opens it.', at);
+  const opened = new Set(project.events.flatMap((e) => e.actions.flatMap((a) => (a.kind === 'doors' ? a.cells.map((c) => `${a.group}:${a.layer}:${c.x}:${c.y}`) : []))));
+  for (const [key, at] of doorLocks) if (!opened.has(key)) add('warning', 'A locked door is not opened by any event.', at);
   for (const [key, at] of keyLocks) {
     const type = KEY_PICKUP_TYPES[key - 1];
     if (!project.groups.some((g) => g.layers.some((l) => l.entities.some((e) => e.type === type)))) add('warning', `A door needs key ${key}, but the map has no key ${key} to pick up.`, at);
@@ -792,37 +964,7 @@ export function validateProject(project: MapProject, options: CompileOptions = {
     if (path.word0 === PATH_ZONE && path.points.length !== 3) add('warning', 'A wander zone needs three points; drag its rectangle again.', at);
     else if (path.points.length < 2) add('warning', 'A path with fewer than two points does nothing.', at);
   }
-  // Triggers: one per channel, each with a pad, acting on places that exist.
-  const pads = new Set<number>();
-  project.groups.forEach((g) => g.layers.forEach((l) => l.behaviors.forEach((b) => b.kind === 'switch' && pads.add(b.channel))));
-  const channels = new Set<number>();
-  for (const t of project.triggers) {
-    const label = `The trigger "${t.name}"`;
-    if (t.channel < SWITCH_CHANNEL_FIRST || t.channel > SWITCH_CHANNEL_LAST) add('error', `${label} has a channel the game does not have.`);
-    if (channels.has(t.channel)) add('error', `Two triggers share channel ${t.channel}.`);
-    channels.add(t.channel);
-    if (!pads.has(t.channel) && t.actions.length) add('warning', `${label} has no pad to step on, so it never fires.`);
-    for (const a of t.actions) {
-      const layer = project.groups[a.group]?.layers[a.layer];
-      const at = { group: a.group, layer: a.layer, x: 'x' in a ? (a.kind === 'effect' ? a.x >> 8 : a.x) : 0, y: 'y' in a ? (a.kind === 'effect' ? a.y >> 8 : a.y) : 0 };
-      if (!layer) {
-        add('error', `${label} acts on a layer that is not in the map.`);
-        continue;
-      }
-      if (a.kind === 'break') {
-        const index = a.y * layer.width + a.x;
-        if (layer.behaviors.get(index)?.kind !== 'breakable' && !layer.overlays.get(index)?.breakable) add('warning', `${label} breaks a cell that is not breakable, so nothing happens there.`, at);
-      } else if (a.kind === 'retexture') {
-        if (a.x >= layer.width || a.y >= layer.height) add('error', `${label} changes a cell outside its layer.`, at);
-      } else if (a.kind === 'effect') {
-        if (!project.effects.some((f) => f.id === a.effect)) add('error', `${label} plays an effect that is not in the map.`, at);
-      } else {
-        const e = layer.entities.find((x) => x.id === a.entity);
-        if (!e) add('error', `${label} reveals an entity that is no longer in the map.`);
-        else if (!e.disabled) add('warning', `${label} reveals an entity that is already there: set it to start disabled.`, { group: a.group, layer: a.layer, x: e.x >> 8, y: e.y >> 8 });
-      }
-    }
-  }
+  validateEvents(project, add);
 
   for (const model of project.models) {
     const definition = project.definitions[model.definitionId];
@@ -835,7 +977,11 @@ export function validateProject(project: MapProject, options: CompileOptions = {
   const starts = project.groups[project.initialGroup]?.layers.flatMap((l) => l.entities.filter((e) => e.type === 1 && !e.disabled)) ?? [];
   if (!starts.length) add('error', 'The starting area needs a player start.');
   else if (starts.length > 1) add('warning', 'The starting area has more than one player start; the game picks one.');
-  if (!exits) add('info', 'The map has no exit cells, so it can only be left from the pause menu.');
+  const actions = project.events.flatMap((e) => e.actions);
+  const wins = actions.some((a) => a.kind === 'win');
+  if (!exits && !wins) add('info', 'The map has no exit cells or winning event, so it can only be left from the pause menu.');
+  if (exits && project.exitRule === 'events' && !actions.some((a) => a.kind === 'exit')) add('warning', 'The exit opens by events, but no event opens it.');
+  if (project.exitRule !== 'events' && actions.some((a) => a.kind === 'exit')) add('info', 'An event opens the exit, but the exit does not wait for events (Map → Exit).');
   if (friendCount > MAX_FRIENDS) add('error', `The map has ${friendCount} friendly characters; the game looks after at most ${MAX_FRIENDS}.`);
   if (placedEffects > MAX_EFFECT_EMITTERS) add('error', `The map places ${placedEffects} effects; the game runs at most ${MAX_EFFECT_EMITTERS}.`);
   if (project.briefing.mode === 'custom') {
@@ -850,7 +996,7 @@ export function validateProject(project: MapProject, options: CompileOptions = {
 export function compileProject(project: MapProject, options: CompileOptions = {}): CompiledMap {
   const issues = validateProject(project, options);
   if (issues.some((i) => i.level === 'error')) throw new CompileError(issues);
-  const { map, composer, sounds, effects, friends, triggers } = composeProject(project, options, issues);
+  const { map, composer, sounds, effects, friends, events } = composeProject(project, options, issues);
   const bank = { tiles: composer.tiles, generated: composer.generatedTiles };
   if (issues.some((i) => i.level === 'error')) throw new CompileError(issues);
 
@@ -896,7 +1042,7 @@ export function compileProject(project: MapProject, options: CompileOptions = {}
     sounds,
     effects,
     friends,
-    triggers,
+    events,
     issues,
     stats: {
       definitions: map.definitions.length,

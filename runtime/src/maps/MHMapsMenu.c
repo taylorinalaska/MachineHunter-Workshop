@@ -8,6 +8,7 @@
 #include "MHEffectEmitters.h"
 #include "MHFriends.h"
 #include "MHSwitches.h"
+#include "MHEvents.h"
 
 /*
  * Machine Hunter native MAPS menu + custom level package loader.
@@ -40,6 +41,12 @@ typedef int MH_BOOL;
 #define MH_MENU_STRIDE 0x34u
 #define MH_MENU_DWORDS 13u
 #define MH_MAP_MENU_STATE 11u
+#define MH_SOUND_SET_MAX 255u
+/* Campaigns: mods\<id>\campaigns\<folder>\campaign.json and the maps beside it. */
+#define MH_PACKAGE_CAMPAIGNS_DIR "campaigns"
+#define MH_MAX_CAMPAIGNS 64u
+#define MH_MAX_CAMPAIGN_STEPS 64u
+#define MH_CAMPAIGN_FILE_CAP (64u*1024u)
 #define MH_MAX_MAPS 64u
 /* The screen has room for nine rows under the title before the game's own
    key hint: eight maps and BACK, or seven maps, the page row and BACK. */
@@ -72,6 +79,13 @@ typedef int MH_BOOL;
 #define MH_MENU_RENDER_INIT       0x0040C050u
 #define MH_MENU_SELECTOR          0x0042D680u
 #define MH_START_GAME_THUNK       0x00401F5Fu
+/* Frontend entry 0x0042C740 (flow 1, menu state 0, mission 0, main menu). */
+#define MH_FRONTEND_THUNK         0x00401005u
+/* Statistics dismissal: increments the mission (0x004AFE98), then queues the
+   next mission's briefing, or the campaign ending when the next record is the
+   sentinel. Its first instruction (mov eax,[0x004AFE98]) becomes a call. */
+#define MH_STATS_DISMISS_CODE     0x0044E85Fu
+#define MH_STATS_DISMISS_DONE     0x0044E894u
 #define MH_GAME_FLOW_STATE        0x004AF8CCu
 #define MH_CURRENT_MISSION        0x004AFE98u
 #define MH_MISSION_LEVEL_BYTE     0x00489869u
@@ -87,6 +101,12 @@ typedef int MH_BOOL;
    countdown 0x004B63FC is zero; selector 5 is the path most levels share. */
 #define MH_MISSION_SELECTORS      0x0041FDBCu
 #define MH_LEVEL_MINES4           3u
+/* Exit-ready query 0x0041F8B0 (run every frame by the mission update) sets the
+   exit-ready latch when the share of robots destroyed, in percent, reaches a
+   threshold picked by difficulty from one of these two five-dword tables. */
+#define MH_EXIT_THRESHOLDS_A      0x00489B78u
+#define MH_EXIT_THRESHOLDS_B      0x00489B90u
+#define MH_EXIT_NEVER             0x7FFFFFFFu
 #define MH_MISSION_SELECTOR_SHARED 5u
 #define MH_BRIEFING_TEXT_TABLE    0x00489F80u
 #define MH_BRIEFING_BG_TABLE      0x00489FE8u
@@ -168,6 +188,27 @@ static mh_u32 g_maps_unlock_tick;
 static mh_u32 g_last_render_state=0xffffffffu;
 
 static char g_maps_label[] = "MAPS";
+static char g_start_label[] = "START GAME";
+static char g_retail_label[] = "MACHINE HUNTER";
+static char g_custom_label[] = "CUSTOM";
+static char g_no_campaigns_label[] = "NO CUSTOM CAMPAIGNS";
+
+/* What the menu in state 11 shows: the maps, the START GAME choice, or the campaigns. */
+enum { MH_MENU_MODE_MAPS=0, MH_MENU_MODE_START, MH_MENU_MODE_CAMPAIGNS };
+static int g_menu_mode;
+static int g_menu_dirty=1;
+static MHMenuRecord g_original_start_row;
+
+typedef struct MHCampaignStep { mh_u8 video; char file[MH_NAME_CAP]; } MHCampaignStep;
+static char g_campaign_dirs[MH_MAX_CAMPAIGNS][MH_PATH_CAP];
+static char g_campaign_names[MH_MAX_CAMPAIGNS][MH_NAME_CAP];
+static mh_u32 g_campaign_count;
+static MHCampaignStep g_steps[MH_MAX_CAMPAIGN_STEPS];
+static mh_u32 g_step_count, g_step_next;
+static int g_campaign_active;
+static char g_campaign_dir[MH_PATH_CAP];
+static mh_u8 g_campaign_json[MH_CAMPAIGN_FILE_CAP];
+static int g_errors_quiet;
 static char g_back_label[] = "BACK";
 static char g_empty_label[] = "NO CUSTOM MAPS";
 static char g_error_title[] = "Machine Hunter - Maps";
@@ -193,7 +234,8 @@ typedef struct MHSpriteOverride {
 
 typedef enum MHExitRule {
     MH_EXIT_INHERIT=0,
-    MH_EXIT_UNCONDITIONAL=1
+    MH_EXIT_UNCONDITIONAL=1,
+    MH_EXIT_EVENTS=2        /* closed until an event opens it */
 } MHExitRule;
 
 typedef struct MHPackageSound {
@@ -213,6 +255,7 @@ typedef struct MHCustomPackage {
     mh_u32 initial_group;
     int initial_group_set;
     MHExitRule exit_rule;
+    mh_u32 sound_set[MH_SOUND_SET_MAX], sound_set_count;
     const MHPackageEntry *map;
     const MHPackageEntry *terrain;
     const MHPackageEntry *pal;
@@ -232,14 +275,9 @@ typedef struct MHCustomPackage {
     mh_u32 effect_count;
     MHFriend friends[MH_MAX_FRIENDS];
     mh_u32 friend_count;
-    MHSwitch switches[MH_MAX_SWITCHES];
-    mh_u32 switch_count;
     MHSwitchDoor switch_doors[MH_MAX_SWITCH_DOORS];
     mh_u32 switch_door_count;
-    MHTrigger triggers[MH_MAX_TRIGGERS];
-    mh_u32 trigger_count;
-    MHTriggerAction trigger_actions[MH_MAX_TRIGGER_ACTIONS];
-    mh_u32 trigger_action_count;
+    MHEventSet events;
     char briefing_text[MH_BRIEFING_TEXT_CAP];
     char briefing_title[MH_BRIEFING_TITLE_CAP];
     int briefing_text_set;
@@ -255,6 +293,9 @@ static MHCustomPackage g_package;
 static mh_u32 g_original_initial_group;
 static mh_u8 g_original_mission_selector;
 static int g_mission_selector_patched;
+static mh_u32 g_original_thresholds[10];
+static int g_thresholds_patched;
+static int g_exit_opened;
 static int g_initial_group_patched;
 static mh_u32 g_original_briefing_text_ptr;
 static int g_briefing_text_patched;
@@ -473,7 +514,7 @@ static void map_error(const char *message, const char *name)
     g_api->log("MH Maps Menu: custom map load rejected");
     if (name) g_api->log(name);
     if (message) g_api->log(message);
-    if (g_message_box && message) {
+    if (g_message_box && message && !g_errors_quiet) {
         hwnd_addr=g_api->symbol("window.hwnd");
         if (hwnd_addr) g_api->read_memory(hwnd_addr,&hwnd,4);
         g_message_box((void *)hwnd,message,g_error_title,MH_MB_ICONERROR);
@@ -897,7 +938,7 @@ static int parse_sound_emitters(const mh_u8 *arr, const mh_u8 *arr_end)
 }
 
 /* A list of cells within a storey: [ { "group": n, "layer": n, "x": n, "y": n, "<key>": n }, ... ],
-   for switches (key "channel") and the doors they open (key "lock"). Channels run 6..31; door locks run 0..31. */
+   for the doors (key "lock", 0..31, with "axis"). */
 static int parse_cells(const mh_u8 *arr, const mh_u8 *arr_end, const char *key, mh_u32 *out, mh_u32 cap, mh_u32 *count)
 {
     const mh_u8 *p=json_ws(arr,arr_end);
@@ -921,6 +962,274 @@ static int parse_cells(const mh_u8 *arr, const mh_u8 *arr_end, const char *key, 
         p=json_ws(p+1,arr_end);
     }
     return 0;
+}
+
+/* ------------------------------------------------------------- events */
+
+/* A number that may be negative. */
+static int json_member_i32(const mh_u8 *obj, const mh_u8 *obj_end, const char *key, mh_i32 *out)
+{
+    const mh_u8 *v,*ve,*p;
+    mh_u32 value=0;
+    int negative=0;
+    if (!json_object_get(obj,obj_end,key,&v,&ve)) return 0;
+    p=json_ws(v,ve);
+    if (p<ve && *p=='-') { negative=1; ++p; }
+    if (!json_u32(p,ve,&value) || value>0x7FFFFFFFu) return -1;
+    *out=negative ? -(mh_i32)value : (mh_i32)value;
+    return 1;
+}
+
+/* true/false, or a number (non-zero is true). Absent is false. */
+static int json_member_flag(const mh_u8 *obj, const mh_u8 *obj_end, const char *key, mh_u32 *out)
+{
+    const mh_u8 *v,*ve,*p;
+    *out=0;
+    if (!json_object_get(obj,obj_end,key,&v,&ve)) return 0;
+    p=json_ws(v,ve);
+    if (p+4<=ve && p[0]=='t' && p[1]=='r' && p[2]=='u' && p[3]=='e') { *out=1; return 1; }
+    if (p+5<=ve && p[0]=='f' && p[1]=='a' && p[2]=='l' && p[3]=='s' && p[4]=='e') return 1;
+    return json_u32(v,ve,out) ? (*out=*out!=0u, 1) : -1;
+}
+
+/* Walk the objects of a JSON array member: calls `each` with each object; fails on anything else. */
+typedef int (*json_each_fn)(const mh_u8 *obj, const mh_u8 *obj_end, void *ctx);
+static int json_each(const mh_u8 *obj, const mh_u8 *obj_end, const char *key, json_each_fn each, void *ctx)
+{
+    const mh_u8 *arr,*arr_end,*q;
+    if (!json_object_get(obj,obj_end,key,&arr,&arr_end)) return 1;
+    q=json_ws(arr,arr_end);
+    if (q>=arr_end || *q!='[') return 0;
+    q=json_ws(q+1,arr_end);
+    while (q<arr_end && *q!=']') {
+        const mh_u8 *e=json_skip_value(q,arr_end,0);
+        if (!e || *q!='{' || !each(q,e,ctx)) return 0;
+        q=json_ws(e,arr_end);
+        if (q<arr_end && *q==',') q=json_ws(q+1,arr_end);
+    }
+    return 1;
+}
+
+typedef struct { mh_u32 *first, *count; const char *value_key; mh_u32 initial; } MHCellsCtx;
+
+/* { "x", "y" [, value_key] } into the cell pool. */
+static int event_cell(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHCellsCtx *c=(MHCellsCtx *)ctx;
+    MHEventSet *set=&g_package.events;
+    MHEventCell *cell;
+    if (set->cell_count>=MH_MAX_EVENT_CELLS) return 0;
+    cell=&set->cells[set->cell_count];
+    if (json_member_u32(p,ve,"x",&cell->x)!=1 || json_member_u32(p,ve,"y",&cell->y)!=1 || cell->x>4095u || cell->y>4095u) return 0;
+    cell->value=c->initial;
+    if (c->value_key && json_member_u32(p,ve,c->value_key,&cell->value)!=1) return 0;
+    if (!*c->count) *c->first=set->cell_count;
+    ++set->cell_count;
+    ++*c->count;
+    return 1;
+}
+
+static int event_cells(const mh_u8 *p, const mh_u8 *ve, const char *key, const char *value_key, mh_u32 initial, mh_u32 *first, mh_u32 *count)
+{
+    MHCellsCtx c;
+    c.first=first; c.count=count; c.value_key=value_key; c.initial=initial;
+    *first=g_package.events.cell_count; *count=0;
+    return json_each(p,ve,key,event_cell,&c);
+}
+
+typedef struct { mh_u32 *first, *count; } MHTargetsCtx;
+
+/* { "group", "layer", "x", "y", "type" } into the target pool. */
+static int event_target(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHTargetsCtx *c=(MHTargetsCtx *)ctx;
+    MHEventSet *set=&g_package.events;
+    MHEventTarget *t;
+    if (set->target_count>=MH_MAX_EVENT_TARGETS) return 0;
+    t=&set->targets[set->target_count];
+    zero_bytes(t,sizeof(*t));
+    if (json_member_u32(p,ve,"group",&t->group)<0 || t->group>2u || json_member_u32(p,ve,"layer",&t->layer)<0 || t->layer>31u) return 0;
+    if (json_member_u32(p,ve,"x",&t->x)!=1 || json_member_u32(p,ve,"y",&t->y)!=1 || t->x>0x7fffu || t->y>0x7fffu) return 0;
+    if (json_member_u32(p,ve,"type",&t->type)!=1 || t->type>255u) return 0;
+    if (!*c->count) *c->first=set->target_count;
+    ++set->target_count;
+    ++*c->count;
+    return 1;
+}
+
+static int event_targets(const mh_u8 *p, const mh_u8 *ve, mh_u32 *first, mh_u32 *count)
+{
+    MHTargetsCtx c;
+    c.first=first; c.count=count;
+    *first=g_package.events.target_count; *count=0;
+    return json_each(p,ve,"targets",event_target,&c);
+}
+
+static int event_place(const mh_u8 *p, const mh_u8 *ve, mh_u32 *group, mh_u32 *layer)
+{
+    *group=0; *layer=0;
+    return json_member_u32(p,ve,"group",group)>=0 && *group<=2u && json_member_u32(p,ve,"layer",layer)>=0 && *layer<=31u;
+}
+
+static int event_when(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHEventSet *set=&g_package.events;
+    MHEventWhen *w;
+    char kind[16];
+    (void)ctx;
+    if (set->when_count>=MH_MAX_EVENT_WHENS || json_member_string(p,ve,"kind",kind,sizeof(kind))!=1) return 0;
+    w=&set->whens[set->when_count];
+    zero_bytes(w,sizeof(*w));
+    if (str_ieq(kind,"start")) w->kind=MH_WHEN_START;
+    else if (str_ieq(kind,"time")) { w->kind=MH_WHEN_TIME; if (json_member_u32(p,ve,"ms",&w->value)!=1) return 0; }
+    else if (str_ieq(kind,"enter") || str_ieq(kind,"destroyed")) {
+        w->kind=str_ieq(kind,"enter") ? MH_WHEN_ENTER : MH_WHEN_DESTROYED;
+        if (!event_place(p,ve,&w->group,&w->layer)) return 0;
+        /* A watched cell remembers the definition it shows; 0xFFFFFFFF until the first look. */
+        if (!event_cells(p,ve,"cells",0,0xFFFFFFFFu,&w->first,&w->count)) return 0;
+    } else if (str_ieq(kind,"killed") || str_ieq(kind,"collected")) {
+        w->kind=str_ieq(kind,"killed") ? MH_WHEN_KILLED : MH_WHEN_COLLECTED;
+        if (!event_targets(p,ve,&w->first,&w->count) || json_member_flag(p,ve,"all",&w->value)<0) return 0;
+    } else if (str_ieq(kind,"event")) { w->kind=MH_WHEN_EVENT; if (json_member_u32(p,ve,"event",&w->value)!=1 || w->value>=MH_MAX_EVENTS) return 0; }
+    else return 0;
+    ++set->when_count;
+    return 1;
+}
+
+static int event_condition(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHEventSet *set=&g_package.events;
+    MHEventCondition *c;
+    char kind[16],op[16];
+    (void)ctx;
+    if (set->condition_count>=MH_MAX_EVENT_CONDITIONS || json_member_string(p,ve,"kind",kind,sizeof(kind))!=1) return 0;
+    c=&set->conditions[set->condition_count];
+    zero_bytes(c,sizeof(*c));
+    if (str_ieq(kind,"key")) { c->kind=MH_IF_KEY; if (json_member_u32(p,ve,"key",&c->a)!=1 || c->a<1u || c->a>5u || json_member_flag(p,ve,"has",&c->b)<0) return 0; }
+    else if (str_ieq(kind,"ran")) { c->kind=MH_IF_RAN; if (json_member_u32(p,ve,"event",&c->a)!=1 || json_member_flag(p,ve,"has",&c->b)<0) return 0; }
+    else if (str_ieq(kind,"counter")) {
+        c->kind=MH_IF_COUNTER;
+        if (json_member_u32(p,ve,"counter",&c->a)!=1 || c->a>=MH_EVENT_COUNTERS || json_member_string(p,ve,"op",op,sizeof(op))!=1 || json_member_i32(p,ve,"value",&c->c)!=1) return 0;
+        c->b=str_ieq(op,"atLeast") ? MH_OP_AT_LEAST : str_ieq(op,"atMost") ? MH_OP_AT_MOST : MH_OP_EXACTLY;
+    } else return 0;
+    ++set->condition_count;
+    return 1;
+}
+
+static int event_particle(const mh_u8 *q, const mh_u8 *pe, void *ctx)
+{
+    MHEffectEmitter *e=(MHEffectEmitter *)ctx;
+    mh_u32 fx=0,spread=0;
+    if (e->layer_count>=MH_EFFECT_MAX_LAYERS) return 0;
+    if (json_member_u32(q,pe,"fx",&fx)!=1 || !MHEffectIdAllowed(g_api,fx)) return 0;
+    if (json_member_u32(q,pe,"spread",&spread)<0 || spread>0x400u) return 0;
+    e->fx[e->layer_count]=fx;
+    e->spread[e->layer_count]=spread;
+    ++e->layer_count;
+    return 1;
+}
+
+static int event_action(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHEventSet *set=&g_package.events;
+    MHEventAction *a;
+    char kind[16],op[16];
+    (void)ctx;
+    if (set->action_count>=MH_MAX_EVENT_ACTIONS || json_member_string(p,ve,"kind",kind,sizeof(kind))!=1) return 0;
+    a=&set->actions[set->action_count];
+    zero_bytes(a,sizeof(*a));
+    if (str_ieq(kind,"doors")) { a->kind=MH_DO_DOORS; if (!event_place(p,ve,&a->group,&a->layer) || !event_cells(p,ve,"doors","channel",0,&a->first,&a->count)) return 0; }
+    else if (str_ieq(kind,"break")) { a->kind=MH_DO_BREAK; if (!event_place(p,ve,&a->group,&a->layer) || !event_cells(p,ve,"cells",0,0,&a->first,&a->count)) return 0; }
+    else if (str_ieq(kind,"cells")) { a->kind=MH_DO_CELLS; if (!event_place(p,ve,&a->group,&a->layer) || !event_cells(p,ve,"cells","definition",0,&a->first,&a->count)) return 0; }
+    else if (str_ieq(kind,"effect")) {
+        mh_u32 x=0,y=0,z=0;
+        a->kind=MH_DO_EFFECT;
+        if (json_member_u32(p,ve,"group",&a->effect.group)<0 || a->effect.group>2u) return 0;
+        if (json_member_u32(p,ve,"x",&x)!=1 || json_member_u32(p,ve,"y",&y)!=1 || json_member_u32(p,ve,"z",&z)<0 || x>0x7fffu || y>0x7fffu || z>0x7fffu) return 0;
+        if (!json_each(p,ve,"particles",event_particle,&a->effect) || !a->effect.layer_count) return 0;
+        a->effect.x=(mh_i32)x; a->effect.y=(mh_i32)y; a->effect.z=(mh_i32)z; a->effect.every=1u;
+    } else if (str_ieq(kind,"reveal")) { a->kind=MH_DO_REVEAL; if (!event_targets(p,ve,&a->first,&a->count)) return 0; }
+    else if (str_ieq(kind,"sound")) {
+        char path[MH_PACKAGE_ENTRY_NAME_CAP];
+        a->kind=MH_DO_SOUND;
+        if (json_member_string(p,ve,"file",path,sizeof(path))==1) {
+            if (path_has_parent_ref(path) || !(a->sound_entry=package_find(path))) return 0;
+        } else if (json_member_u32(p,ve,"retail",&a->value)!=1) return 0;
+    } else if (str_ieq(kind,"message")) {
+        a->kind=MH_DO_MESSAGE;
+        if (json_member_string(p,ve,"text",a->text,sizeof(a->text))<0 || json_member_u32(p,ve,"ms",&a->value)!=1) return 0;
+    } else if (str_ieq(kind,"key")) { a->kind=MH_DO_KEY; if (json_member_u32(p,ve,"key",&a->value)!=1 || a->value<1u || a->value>5u || json_member_flag(p,ve,"give",&a->op)<0) return 0; }
+    else if (str_ieq(kind,"counter")) { a->kind=MH_DO_COUNTER; if (json_member_u32(p,ve,"counter",&a->value)!=1 || a->value>=MH_EVENT_COUNTERS || json_member_i32(p,ve,"add",&a->number)!=1) return 0; }
+    else if (str_ieq(kind,"wait")) { a->kind=MH_DO_WAIT; if (json_member_u32(p,ve,"ms",&a->value)!=1) return 0; }
+    else if (str_ieq(kind,"event")) {
+        a->kind=MH_DO_EVENT;
+        if (json_member_u32(p,ve,"event",&a->value)!=1 || json_member_string(p,ve,"op",op,sizeof(op))!=1) return 0;
+        a->op=str_ieq(op,"enable") ? MH_EVENT_ENABLE : str_ieq(op,"disable") ? MH_EVENT_DISABLE : MH_EVENT_RUN;
+    } else if (str_ieq(kind,"countdown")) {
+        a->kind=MH_DO_COUNTDOWN;
+        if (json_member_u32(p,ve,"ms",&a->value)!=1 || json_member_string(p,ve,"label",a->text,sizeof(a->text))<0 || json_member_i32(p,ve,"event",&a->number)!=1) return 0;
+    } else if (str_ieq(kind,"stopCountdown")) a->kind=MH_DO_STOP_COUNTDOWN;
+    else if (str_ieq(kind,"exit")) a->kind=MH_DO_EXIT;
+    else if (str_ieq(kind,"win")) a->kind=MH_DO_WIN;
+    else if (str_ieq(kind,"lose")) a->kind=MH_DO_LOSE;
+    else return 0;
+    ++set->action_count;
+    return 1;
+}
+
+/* "events": [ { "name", "enabled": 0|1, "repeat": 0|1, "when": [...], "if": [...], "do": [...] }, ... ]
+   (see packages/core/src/authoring/compile.ts, CompiledEvent). */
+static int event_def(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHEventSet *set=&g_package.events;
+    MHEventDef *e;
+    (void)ctx;
+    if (set->event_count>=MH_MAX_EVENTS) return 0;
+    e=&set->events[set->event_count];
+    zero_bytes(e,sizeof(*e));
+    if (json_member_string(p,ve,"name",e->name,sizeof(e->name))<0) return 0;
+    if (json_member_flag(p,ve,"enabled",&e->enabled)<0 || json_member_flag(p,ve,"repeat",&e->repeat)<0) return 0;
+    e->when_first=set->when_count;
+    if (!json_each(p,ve,"when",event_when,0)) return 0;
+    e->when_count=set->when_count-e->when_first;
+    e->if_first=set->condition_count;
+    if (!json_each(p,ve,"if",event_condition,0)) return 0;
+    e->if_count=set->condition_count-e->if_first;
+    e->do_first=set->action_count;
+    if (!json_each(p,ve,"do",event_action,0)) return 0;
+    e->do_count=set->action_count-e->do_first;
+    ++set->event_count;
+    return 1;
+}
+
+static int parse_events(const mh_u8 *root, const mh_u8 *root_end)
+{
+    mh_u32 i;
+    if (!json_each(root,root_end,"events",event_def,0)) return 0;
+    /* References between events must point inside the list. */
+    for (i=0;i<g_package.events.when_count;++i) if (g_package.events.whens[i].kind==MH_WHEN_EVENT && g_package.events.whens[i].value>=g_package.events.event_count) return 0;
+    for (i=0;i<g_package.events.condition_count;++i) if (g_package.events.conditions[i].kind==MH_IF_RAN && g_package.events.conditions[i].a>=g_package.events.event_count) return 0;
+    return 1;
+}
+
+/* The WAV files events play: loaded with the package, given back with it. */
+static void load_event_sounds(void)
+{
+    mh_u32 i;
+    for (i=0;i<g_package.events.action_count;++i) {
+        MHEventAction *a=&g_package.events.actions[i];
+        const MHPackageEntry *e=(const MHPackageEntry *)a->sound_entry;
+        if (a->kind==MH_DO_SOUND && e && !a->sound) a->sound=MHSoundLoadWavMemory(e->data,e->size);
+    }
+}
+
+static void release_event_sounds(void)
+{
+    mh_u32 i;
+    for (i=0;i<g_package.events.action_count;++i) {
+        MHEventAction *a=&g_package.events.actions[i];
+        if (a->sound) { MHSoundUnloadWav(a->sound); a->sound=0; }
+    }
 }
 
 /* "friends": [ { "group": n, "layer": n, "x": units, "y": units, "type": n, "follow": 0|1 }, ... ]
@@ -991,98 +1300,6 @@ static int parse_effects(const mh_u8 *arr, const mh_u8 *arr_end)
         /* Spread emitters that share a rate over the updates, so they do not all puff together. */
         e->phase=(x*7u+y*13u)%e->every;
         ++g_package.effect_count;
-        p=json_ws(ve,arr_end);
-        if (p>=arr_end || *p==']') return p<arr_end && *p==']';
-        if (*p!=',') return 0;
-        p=json_ws(p+1,arr_end);
-    }
-    return 0;
-}
-
-/* "triggers": [ { "channel": 6..31, "once": 0|1, "actions": [ action, ... ] }, ... ] where an action is
-   { "kind": "break", "group", "layer", "x", "y" }, { "kind": "cell", ..., "definition": id },
-   { "kind": "effect", "group", "x", "y", "z" (map units), "particles": [ { "fx", "spread" }, ... ] }
-   or { "kind": "reveal", "group", "layer", "x", "y" (map units), "type": map type }. */
-static int text_is(const char *s, const char *t)
-{
-    while (*s && *s==*t) { ++s; ++t; }
-    return *s==*t;
-}
-
-static int parse_trigger_action(const mh_u8 *p, const mh_u8 *ve, MHTriggerAction *a)
-{
-    char kind[12];
-    zero_bytes(a,sizeof(*a));
-    if (json_member_string(p,ve,"kind",kind,sizeof(kind))!=1) return 0;
-    if (json_member_u32(p,ve,"group",&a->group)<0 || a->group>2u || json_member_u32(p,ve,"layer",&a->layer)<0 || a->layer>31u) return 0;
-    if (json_member_u32(p,ve,"x",&a->x)!=1 || json_member_u32(p,ve,"y",&a->y)!=1 || a->x>0x7fffu || a->y>0x7fffu) return 0;
-    if (text_is(kind,"break")) { a->kind=MH_TRIGGER_BREAK; return a->x<4096u && a->y<4096u; }
-    if (text_is(kind,"cell")) {
-        a->kind=MH_TRIGGER_CELL;
-        return a->x<4096u && a->y<4096u && json_member_u32(p,ve,"definition",&a->value)==1 && a->value<2048u;
-    }
-    if (text_is(kind,"reveal")) {
-        a->kind=MH_TRIGGER_REVEAL;
-        return json_member_u32(p,ve,"type",&a->value)==1 && a->value<256u;
-    }
-    if (text_is(kind,"effect")) {
-        const mh_u8 *parts,*parts_end,*q;
-        mh_u32 z=0;
-        MHEffectEmitter *e=&a->effect;
-        a->kind=MH_TRIGGER_EFFECT;
-        if (json_member_u32(p,ve,"z",&z)<0 || z>0x7fffu) return 0;
-        if (!json_object_get(p,ve,"particles",&parts,&parts_end)) return 0;
-        q=json_ws(parts,parts_end);
-        if (q>=parts_end || *q!='[') return 0;
-        q=json_ws(q+1,parts_end);
-        while (q<parts_end && *q!=']') {
-            const mh_u8 *pe=json_skip_value(q,parts_end,0);
-            mh_u32 fx=0,spread=0;
-            if (!pe || *q!='{' || e->layer_count>=MH_EFFECT_MAX_LAYERS) return 0;
-            if (json_member_u32(q,pe,"fx",&fx)!=1 || !MHEffectIdAllowed(g_api,fx)) return 0;
-            if (json_member_u32(q,pe,"spread",&spread)<0 || spread>0x400u) return 0;
-            e->fx[e->layer_count]=fx;
-            e->spread[e->layer_count]=spread;
-            ++e->layer_count;
-            q=json_ws(pe,parts_end);
-            if (q<parts_end && *q==',') q=json_ws(q+1,parts_end);
-        }
-        e->group=a->group; e->x=(mh_i32)a->x; e->y=(mh_i32)a->y; e->z=(mh_i32)z; e->every=1u;
-        return e->layer_count>0u;
-    }
-    return 0;
-}
-
-static int parse_triggers(const mh_u8 *arr, const mh_u8 *arr_end)
-{
-    const mh_u8 *p=json_ws(arr,arr_end);
-    if (p>=arr_end || *p!='[') return 0;
-    p=json_ws(p+1,arr_end);
-    if (p<arr_end && *p==']') return 1;
-    while (p<arr_end) {
-        const mh_u8 *ve=json_skip_value(p,arr_end,0),*acts,*acts_end,*q;
-        MHTrigger *t;
-        if (!ve || *p!='{' || g_package.trigger_count>=MH_MAX_TRIGGERS) return 0;
-        t=&g_package.triggers[g_package.trigger_count];
-        zero_bytes(t,sizeof(*t));
-        if (json_member_u32(p,ve,"channel",&t->channel)!=1 || t->channel<6u || t->channel>31u) return 0;
-        if (json_member_u32(p,ve,"once",&t->once)<0) return 0;
-        t->first=g_package.trigger_action_count;
-        if (json_object_get(p,ve,"actions",&acts,&acts_end)) {
-            q=json_ws(acts,acts_end);
-            if (q>=acts_end || *q!='[') return 0;
-            q=json_ws(q+1,acts_end);
-            while (q<acts_end && *q!=']') {
-                const mh_u8 *ae=json_skip_value(q,acts_end,0);
-                if (!ae || *q!='{' || g_package.trigger_action_count>=MH_MAX_TRIGGER_ACTIONS) return 0;
-                if (!parse_trigger_action(q,ae,&g_package.trigger_actions[g_package.trigger_action_count])) return 0;
-                ++g_package.trigger_action_count;
-                ++t->count;
-                q=json_ws(ae,acts_end);
-                if (q<acts_end && *q==',') q=json_ws(q+1,acts_end);
-            }
-        }
-        ++g_package.trigger_count;
         p=json_ws(ve,arr_end);
         if (p>=arr_end || *p==']') return p<arr_end && *p==']';
         if (*p!=',') return 0;
@@ -1265,14 +1482,28 @@ static int package_parse_manifest(const MHPackageEntry *manifest, const char **e
     }
 
     g_package.exit_rule=MH_EXIT_INHERIT;
+    /* Game sound effects the map loads besides the theme's own list. */
+    g_package.sound_set_count=0;
+    if (json_object_get(root,root_end,"sound_set",&obj,&obj_end)) {
+        const mh_u8 *p=json_ws(obj+1,obj_end);
+        while (p<obj_end && *p!=']' && g_package.sound_set_count<MH_SOUND_SET_MAX) {
+            const mh_u8 *e=json_skip_value(p,obj_end,0);
+            mh_u32 id;
+            if (!e || !json_u32(p,e,&id)) { *error_out="sound_set must list sound effect numbers."; return 0; }
+            g_package.sound_set[g_package.sound_set_count++]=id;
+            p=json_ws(e,obj_end);
+            if (p<obj_end && *p==',') p=json_ws(p+1,obj_end);
+        }
+    }
     if (json_object_get(root,root_end,"exit_rule",&obj,&obj_end)) {
         if (*obj!='{') { *error_out="exit_rule must be an object."; return 0; }
         mode[0]=0;
         r=json_member_string(obj,obj_end,"type",mode,sizeof(mode));
         if (r<0) { *error_out="exit_rule.type must be a string."; return 0; }
         if (r==1 && str_ieq(mode,"unconditional")) g_package.exit_rule=MH_EXIT_UNCONDITIONAL;
+        else if (r==1 && str_ieq(mode,"events")) g_package.exit_rule=MH_EXIT_EVENTS;
         else if (r==0 || str_ieq(mode,"inherit")) g_package.exit_rule=MH_EXIT_INHERIT;
-        else { *error_out="This build supports exit_rule types inherit and unconditional."; return 0; }
+        else { *error_out="This build supports exit_rule types inherit, unconditional and events."; return 0; }
     }
 
     if (assets) {
@@ -1289,14 +1520,9 @@ static int package_parse_manifest(const MHPackageEntry *manifest, const char **e
     if (json_object_get(root,root_end,"sounds",&obj,&obj_end)) {
         if (!parse_sound_emitters(obj,obj_end)) { *error_out="sounds must be a list of at most 48 emitters, each naming an embedded WAV with a position and a delay."; return 0; }
     }
-    if (json_object_get(root,root_end,"switches",&obj,&obj_end)) {
-        if (!parse_cells(obj,obj_end,"channel",(mh_u32 *)g_package.switches,MH_MAX_SWITCHES,&g_package.switch_count)) { *error_out="switches must list at most 32 cells, each with a channel from 6 to 31."; return 0; }
-    }
+    if (!parse_events(root,root_end)) { *error_out="events must list at most 64 events, each with its triggers, conditions and actions within the runtime's limits (see the Workshop's checks)."; return 0; }
     if (json_object_get(root,root_end,"doors",&obj,&obj_end)) {
         if (!parse_cells(obj,obj_end,"lock",(mh_u32 *)g_package.switch_doors,MH_MAX_SWITCH_DOORS,&g_package.switch_door_count)) { *error_out="doors must list at most 64 cells, each with a lock from 0 to 31."; return 0; }
-    }
-    if (json_object_get(root,root_end,"triggers",&obj,&obj_end)) {
-        if (!parse_triggers(obj,obj_end)) { *error_out="triggers must list at most 26 triggers, each with a channel from 6 to 31, and at most 128 actions in all: break, cell, effect or reveal, each with its place."; return 0; }
     }
     if (json_object_get(root,root_end,"friends",&obj,&obj_end)) {
         if (!parse_friends(obj,obj_end)) { *error_out="friends must list at most 16 characters, each with its area, storey, position and type."; return 0; }
@@ -1405,6 +1631,15 @@ static int find_mission_for_level(mh_u32 level, mh_u32 *mission_out)
 }
 
 
+static void set_exit_thresholds(mh_u32 value)
+{
+    mh_u32 t[5];
+    mh_u32 i;
+    for (i=0;i<5u;++i) t[i]=value;
+    g_api->write_memory(MH_EXIT_THRESHOLDS_A,t,20);
+    g_api->write_memory(MH_EXIT_THRESHOLDS_B,t,20);
+}
+
 static void restore_package_patches(void)
 {
     mh_u32 address;
@@ -1418,9 +1653,15 @@ static void restore_package_patches(void)
         g_api->write_memory(MH_MISSION_SELECTORS+MH_LEVEL_MINES4,&g_original_mission_selector,1);
         g_mission_selector_patched=0;
     }
+    if (g_thresholds_patched) {
+        g_api->write_memory(MH_EXIT_THRESHOLDS_A,g_original_thresholds,20);
+        g_api->write_memory(MH_EXIT_THRESHOLDS_B,g_original_thresholds+5,20);
+        g_thresholds_patched=0;
+    }
     MHEntityOverridesRestore(g_api);
     MHFriendsArm(0,0u);
-    MHSwitchesArm(0,0u,0,0u,0,0u,0,0u);
+    MHSwitchesArm(0,0u);
+    MHEventsArm(0,0);
     if (g_briefing_text_patched) {
         address=MH_BRIEFING_TEXT_TABLE+g_package.base_level*4u;
         g_api->write_memory(address,&g_original_briefing_text_ptr,4);
@@ -1454,7 +1695,16 @@ static int prepare_package_runtime(mh_u32 mission)
        set (custom_level_frame). On MINES4 that latch with no escape countdown
        running brings the mine down on the player at once. A custom map has no
        TNT-mine mission, so it takes the shared path instead. */
-    if (g_package.exit_rule==MH_EXIT_UNCONDITIONAL && g_package.base_level==MH_LEVEL_MINES4) {
+    /* Without the theme's mission, the robots-destroyed share no longer
+       decides the exit: always met, or never until an event opens it. */
+    g_exit_opened=0;
+    if (g_package.exit_rule!=MH_EXIT_INHERIT) {
+        if (!g_api->read_memory(MH_EXIT_THRESHOLDS_A,g_original_thresholds,20) ||
+            !g_api->read_memory(MH_EXIT_THRESHOLDS_B,g_original_thresholds+5,20)) return 0;
+        g_thresholds_patched=1;
+        set_exit_thresholds(g_package.exit_rule==MH_EXIT_UNCONDITIONAL ? 0u : MH_EXIT_NEVER);
+    }
+    if (g_package.exit_rule!=MH_EXIT_INHERIT && g_package.base_level==MH_LEVEL_MINES4) {
         mh_u8 shared=MH_MISSION_SELECTOR_SHARED;
         if (!g_api->read_memory(MH_MISSION_SELECTORS+MH_LEVEL_MINES4,&g_original_mission_selector,1)) return 0;
         if (g_original_mission_selector==1u) {
@@ -1465,8 +1715,8 @@ static int prepare_package_runtime(mh_u32 mission)
 
     MHEffectEmittersReset();
     MHFriendsArm(g_package.friends,g_package.friend_count);
-    MHSwitchesArm(g_package.switches,g_package.switch_count,g_package.switch_doors,g_package.switch_door_count,
-                  g_package.triggers,g_package.trigger_count,g_package.trigger_actions,g_package.trigger_action_count);
+    MHSwitchesArm(g_package.switch_doors,g_package.switch_door_count);
+    MHEventsArm(g_api,&g_package.events);
     if (g_package.entity_override_count) {
         if (!MHEntityOverridesApply(g_api,g_package.entity_overrides,g_package.entity_override_count)) return 0;
         g_api->log("MH Maps: custom entity types applied");
@@ -1525,6 +1775,8 @@ static void load_package_sounds(void)
 
 static void clear_override(void)
 {
+    MHEventsArm(0,0);
+    release_event_sounds();
     release_package_sounds();
     restore_package_patches();
     g_override_active=0;
@@ -1619,8 +1871,37 @@ static void MH_CDECL maps_menu_entered(void)
        the retail selector to enter state 11. */
     if (fresh_confirm_edge()) {
         g_maps_page=0u;
+        g_menu_mode=MH_MENU_MODE_MAPS;
+        g_menu_dirty=1;
         arm_maps_confirm_gate();
     }
+}
+
+/* START GAME on the main menu: the choice between the game's own campaign and custom ones. */
+static void MH_CDECL start_menu_entered(void)
+{
+    if (fresh_confirm_edge()) {
+        g_menu_mode=MH_MENU_MODE_START;
+        g_menu_dirty=1;
+        arm_maps_confirm_gate();
+    }
+}
+
+/* BACK from the campaigns, to that choice. */
+static void MH_CDECL campaigns_back(void)
+{
+    if (!maps_selection_allowed() || !fresh_confirm_edge()) return;
+    g_menu_mode=MH_MENU_MODE_START;
+    g_menu_dirty=1;
+    arm_maps_confirm_gate();
+}
+
+static void MH_CDECL custom_entered(void)
+{
+    if (!maps_selection_allowed() || !fresh_confirm_edge()) return;
+    g_menu_mode=MH_MENU_MODE_CAMPAIGNS;
+    g_menu_dirty=1;
+    arm_maps_confirm_gate();
 }
 
 static void schedule_original_start_game(void)
@@ -1637,7 +1918,7 @@ static void schedule_original_start_game(void)
 /* Validate a package, arm it as the level override and start the game through
    the original START GAME path. On failure the user is told why and stays on
    the menu. */
-static int start_map_package(const char *path, const char *name)
+static int arm_map_package(const char *path, const char *name)
 {
     mh_u32 base=0, mission=0;
     const char *package_error=0;
@@ -1669,12 +1950,184 @@ static int start_map_package(const char *path, const char *name)
     g_override_seen=0;
     g_override_active=1;
     load_package_sounds();
+    load_event_sounds();
     g_api->log("MH Maps Menu: .mhproject package validated and armed");
     g_api->log(path);
     g_api->log(MH_LEVEL_NAMES[base]);
+    return 1;
+}
+
+static int start_map_package(const char *path, const char *name)
+{
+    if (!arm_map_package(path,name)) return 0;
     schedule_original_start_game();
     return 1;
 }
+
+/* ------------------------------------------------------------- campaigns */
+
+static void campaign_clear(void)
+{
+    g_campaign_active=0;
+    g_step_count=0;
+    g_step_next=0;
+}
+
+/* A step's file: a plain name in the campaign's folder. */
+static int campaign_file_ok(const char *f)
+{
+    mh_u32 i;
+    if (!f[0] || f[0]=='.') return 0;
+    for (i=0;f[i];++i) if (f[i]=='\\' || f[i]=='/' || f[i]==':') return 0;
+    return 1;
+}
+
+static int campaign_step(const mh_u8 *p, const mh_u8 *ve, void *ctx)
+{
+    MHCampaignStep *s;
+    char file[MH_NAME_CAP];
+    int video=0;
+    (void)ctx;
+    if (g_step_count>=MH_MAX_CAMPAIGN_STEPS) return 0;
+    if (json_member_string(p,ve,"map",file,sizeof(file))!=1) {
+        if (json_member_string(p,ve,"video",file,sizeof(file))!=1) return 0;
+        video=1;
+    }
+    if (!campaign_file_ok(file)) return 0;
+    s=&g_steps[g_step_count++];
+    s->video=(mh_u8)video;
+    copy_string(s->file,sizeof(s->file),file);
+    return 1;
+}
+
+static int load_campaign(const char *dir, const char **error_out)
+{
+    char path[MH_PATH_CAP];
+    mh_u32 size=0;
+    campaign_clear();
+    if (!copy_path(path,sizeof(path),dir) || !append_string(path,sizeof(path),"campaign.json")) { *error_out="The campaign's path is too long."; return 0; }
+    if (!read_file_exact(path,g_campaign_json,MH_CAMPAIGN_FILE_CAP,&size)) { *error_out="Could not read campaign.json."; return 0; }
+    if (!json_each(g_campaign_json,g_campaign_json+size,"steps",campaign_step,0)) { *error_out="campaign.json has a step that is not a map or a video in the campaign's folder."; return 0; }
+    copy_path(g_campaign_dir,sizeof(g_campaign_dir),dir);
+    return 1;
+}
+
+/* The next map of the running campaign; videos on the way are skipped for now. */
+static int next_campaign_map(char *path, mh_u32 cap)
+{
+    while (g_step_next<g_step_count) {
+        const MHCampaignStep *s=&g_steps[g_step_next++];
+        if (s->video) {
+            g_api->log("MH Campaign: skipping a video (no MP4 player yet)");
+            g_api->log(s->file);
+            continue;
+        }
+        return copy_path(path,cap,g_campaign_dir) && append_string(path,cap,s->file);
+    }
+    return 0;
+}
+
+static int start_campaign(const char *dir, const char *name)
+{
+    char path[MH_PATH_CAP];
+    const char *error=0;
+    if (!load_campaign(dir,&error)) { map_error(error,name); return 0; }
+    g_campaign_active=1;
+    if (!next_campaign_map(path,sizeof(path))) { campaign_clear(); map_error("The campaign has no maps.",name); return 0; }
+    if (!start_map_package(path,name)) { campaign_clear(); return 0; }
+    g_api->log("MH Campaign: started");
+    g_api->log(name);
+    return 1;
+}
+
+static void scan_campaigns(void)
+{
+    MH_FIND_DATAA_ fd;
+    MH_HANDLE h;
+    char pattern[MH_PATH_CAP], dir[MH_PATH_CAP], relative[MH_PATH_CAP], file[MH_PATH_CAP], name[MH_NAME_CAP];
+    mh_u32 i, n=MHPackageCount(), size;
+    g_campaign_count=0;
+    if (!g_find_first || !g_find_next || !g_find_close) return;
+    for (i=0;i<n;++i) {
+        const MHPackage *package=MHPackageAt(i);
+        if (!package || !MHPackagePath(package,MH_PACKAGE_CAMPAIGNS_DIR "\\*.*",pattern,sizeof(pattern))) continue;
+        h=g_find_first(pattern,&fd);
+        if (h==MH_INVALID_HANDLE) continue;
+        do {
+            if (!(fd.dwFileAttributes & MH_FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0]=='.') continue;
+            if (g_campaign_count>=MH_MAX_CAMPAIGNS) break;
+            if (!copy_path(relative,sizeof(relative),MH_PACKAGE_CAMPAIGNS_DIR "\\") || !append_string(relative,sizeof(relative),fd.cFileName) ||
+                !append_string(relative,sizeof(relative),"\\") || !MHPackagePath(package,relative,dir,sizeof(dir))) continue;
+            if (!copy_path(file,sizeof(file),dir) || !append_string(file,sizeof(file),"campaign.json")) continue;
+            if (!read_file_exact(file,g_campaign_json,MH_CAMPAIGN_FILE_CAP,&size)) continue;
+            if (json_member_string(g_campaign_json,g_campaign_json+size,"name",name,sizeof(name))!=1 || !name[0]) copy_name(name,fd.cFileName);
+            copy_path(g_campaign_dirs[g_campaign_count],MH_PATH_CAP,dir);
+            make_display_name(g_campaign_names[g_campaign_count],name);
+            ++g_campaign_count;
+        } while (g_find_next(h,&fd));
+        g_find_close(h);
+    }
+}
+
+/* After a custom map's statistics: the campaign's next map, armed on its
+   mission slot less one (the game then adds one), or back to the main menu.
+   Returns 1 when it queued the main menu itself. */
+static int MH_CDECL after_level_stats(void)
+{
+    char path[MH_PATH_CAP];
+    mh_u32 mission=0, action=MH_FRONTEND_THUNK, flow=2u;
+    if (!g_api || !g_override_active) return 0;
+    if (g_campaign_active) {
+        g_errors_quiet=1;
+        while (next_campaign_map(path,sizeof(path))) {
+            if (!arm_map_package(path,path)) continue;
+            g_api->read_memory(MH_CURRENT_MISSION,&mission,4);
+            mission-=1u;
+            g_api->write_memory(MH_CURRENT_MISSION,&mission,4);
+            g_errors_quiet=0;
+            g_api->log("MH Campaign: next map armed");
+            return 0;
+        }
+        g_errors_quiet=0;
+        g_api->log("MH Campaign: finished");
+    }
+    clear_override();
+    campaign_clear();
+    g_api->write_memory(MH_MENU_PENDING_ACTION,&action,4);
+    g_api->write_memory(MH_GAME_FLOW_STATE,&flow,4);
+    g_api->log("MH Maps: custom map finished; back to the main menu");
+    return 1;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+static __declspec(naked) void stats_dismiss_stub(void)
+{
+    __asm {
+        pushad
+        call after_level_stats
+        test eax,eax
+        popad
+        jnz handled
+        mov eax,dword ptr ds:[0x004AFE98]
+        ret
+    handled:
+        add esp,4
+        push MH_STATS_DISMISS_DONE
+        ret
+    }
+}
+
+static int hook_stats_dismiss(const MHHostAPI *api)
+{
+    static const mh_u8 expected[5]={0xA1,0x98,0xFE,0x4A,0x00};
+    mh_u8 call[5]={0xE8,0,0,0,0};
+    mh_u32 rel=(mh_u32)(void *)&stats_dismiss_stub-(MH_STATS_DISMISS_CODE+5u);
+    call[1]=(mh_u8)rel; call[2]=(mh_u8)(rel>>8); call[3]=(mh_u8)(rel>>16); call[4]=(mh_u8)(rel>>24);
+    return api->patch(MH_STATS_DISMISS_CODE,expected,call,5u);
+}
+#else
+static int hook_stats_dismiss(const MHHostAPI *api) { (void)api; return 0; }
+#endif
 
 static mh_u32 maps_page_count(void)
 {
@@ -1716,6 +2169,16 @@ static void MH_CDECL map_selected(void)
     start_map_package(path,name);
 }
 
+static void MH_CDECL campaign_selected(void)
+{
+    mh_u32 sel=0;
+    if (!maps_selection_allowed()) return;
+    if (!fresh_confirm_edge()) return;
+    if (!g_api->read_memory(MH_MENU_SELECTION,&sel,4)) return;
+    if (sel<1u || sel>g_campaign_count || sel>MH_MAPS_ON_ONE_PAGE) return;
+    start_campaign(g_campaign_dirs[sel-1u],g_campaign_names[sel-1u]);
+}
+
 /* The page row: Return shows the next maps, wrapping round to the first page.
    The row's action re-enters the MAPS state, which is what makes the game
    draw the new names: it draws a menu's text once, when the menu is entered. */
@@ -1725,6 +2188,7 @@ static void MH_CDECL maps_next_page(void)
     if (!fresh_confirm_edge()) return;
     g_maps_page=(g_maps_page+1u)%maps_page_count();
     g_maps_page_turned=1;
+    g_menu_dirty=1;
     /* The same Return must not also start the map that is now under the
        highlight: lock confirm as on entering MAPS. */
     arm_maps_confirm_gate();
@@ -1811,6 +2275,7 @@ static mh_u32 MH_STDCALL autostart_launcher_thread(void *unused)
 static int autostart_path_allowed(const char *path)
 {
     static const char suffix[]=".mhproject";
+    static const char campaign[]="campaign.json";
     mh_u32 n=0u;
     if (!path[0] || path[0]=='\\' || path[0]=='/') return 0;
     while (path[n]) {
@@ -1820,6 +2285,7 @@ static int autostart_path_allowed(const char *path)
             (path[n+2u]==0 || path[n+2u]=='\\' || path[n+2u]=='/')) return 0;
         ++n;
     }
+    if (n>=sizeof(campaign) && str_ieq(path+n-(sizeof(campaign)-1u),campaign)) return 1;
     if (n<sizeof(suffix)) return 0;
     return str_ieq(path+n-(sizeof(suffix)-1u),suffix);
 }
@@ -1891,6 +2357,15 @@ static void autostart_poll(mh_u32 state)
     }
     if (++g_autostart_menu_frames<MH_AUTOSTART_MENU_FRAMES) return;
     g_autostart_pending=0;
+    if (ends_with_i(g_autostart_path,"campaign.json")) {
+        char dir[MH_PATH_CAP];
+        mh_u32 n;
+        copy_path(dir,sizeof(dir),g_autostart_path);
+        n=str_len(dir)-(mh_u32)(sizeof("campaign.json")-1u);
+        dir[n]=0;
+        if (start_campaign(dir,g_autostart_path)) g_api->log("MH Campaign: direct start armed from the main menu");
+        return;
+    }
     if (start_map_package(g_autostart_path,g_autostart_path))
         g_api->log("MH Maps: direct start armed from the main menu");
 }
@@ -2009,16 +2484,31 @@ static void MH_STDCALL custom_level_frame(const MHHostAPI *api)
     mh_u32 one=1u, value=0;
     if (!api || !g_override_active || !g_package.active) return;
     MHSoundPrepareKeyPickups();
+    {
+        mh_u32 i;
+        for (i=0;i<g_package.sound_set_count;++i) MHSoundEnsureRetail(g_package.sound_set[i]);
+    }
     package_sounds_frame(api);
     MHEffectEmittersFrame(api,g_package.effects,g_package.effect_count);
     MHFriendsFrame(api);
     MHSwitchesFrame(api);
-    if (g_package.exit_rule==MH_EXIT_UNCONDITIONAL) {
-        if (!api->read_memory(MH_EXIT_READY_LATCH,&value,4) || value==0u)
-            api->write_memory(MH_EXIT_READY_LATCH,&one,4);
-        value=0;
+    MHEventsFrame(api);
+    if (g_package.exit_rule!=MH_EXIT_INHERIT) {
+        mh_u32 done=2u, zero=0u;
+        /* Mission latch 2 is "complete and announced": the theme's goals and
+           its mission-specific updates stay idle. An event opening the exit
+           sets it to 1 (MHEvents), and the game announces it then. */
         if (!api->read_memory(MH_MISSION_COMPLETE_LATCH,&value,4) || value==0u)
-            api->write_memory(MH_MISSION_COMPLETE_LATCH,&one,4);
+            api->write_memory(MH_MISSION_COMPLETE_LATCH,&done,4);
+        if (g_package.exit_rule==MH_EXIT_EVENTS && !g_exit_opened && MHEventsExitOpened()) {
+            g_exit_opened=1;
+            set_exit_thresholds(0u);
+            api->log("MH Maps: an event opened the exit");
+        }
+        value=0;
+        api->read_memory(MH_EXIT_READY_LATCH,&value,4);
+        if (g_package.exit_rule==MH_EXIT_UNCONDITIONAL || g_exit_opened) { if (!value) api->write_memory(MH_EXIT_READY_LATCH,&one,4); }
+        else if (value) api->write_memory(MH_EXIT_READY_LATCH,&zero,4);
     }
 }
 
@@ -2037,6 +2527,17 @@ static int build_main_menu(void)
 
     for (i=0;i<5;++i) copy_bytes(&g_main_menu[i],&original[i],MH_MENU_STRIDE);
 
+    /* START GAME opens a choice: the game's own campaign (its original row) or custom ones. */
+    copy_bytes(&g_original_start_row,&original[1],MH_MENU_STRIDE);
+    /* A submenu row like MAPS (a copy of row 5), at START GAME's place and with its text. */
+    copy_bytes(&g_main_menu[1],&original[5],MH_MENU_STRIDE);
+    g_main_menu[1].v[M_Y]=original[1].v[M_Y];
+    g_main_menu[1].v[M_TEXT]=original[1].v[M_TEXT];
+    g_main_menu[1].v[M_ACTION]=MH_MENU_RENDER_INIT;
+    g_main_menu[1].v[M_IMMEDIATE]=(mh_u32)(void *)&start_menu_entered;
+    g_main_menu[1].v[M_SECONDARY]=0;
+    g_main_menu[1].v[M_NEXT_STATE]=MH_MAP_MENU_STATE;
+
     copy_bytes(&g_main_menu[5],&original[5],MH_MENU_STRIDE);
     g_main_menu[5].v[M_Y]=0xAAu;
     g_main_menu[5].v[M_TEXT]=(mh_u32)(void *)g_maps_label;
@@ -2053,18 +2554,69 @@ static int build_main_menu(void)
     return 1;
 }
 
+/* A row that re-enters state 11, so the game draws the new menu, with a callback that picks it. */
+static void make_menu_link(MHMenuRecord *dst, const MHMenuRecord *proto, const char *text, mh_u32 y, void (MH_CDECL *pick)(void))
+{
+    make_text_row(dst,proto,text,y);
+    dst->v[M_ACTION]=MH_MENU_RENDER_INIT;
+    dst->v[M_IMMEDIATE]=(mh_u32)(void *)pick;
+    dst->v[M_NEXT_STATE]=MH_MAP_MENU_STATE;
+}
+
+static int build_start_menu(const MHMenuRecord *title_proto, const MHMenuRecord *row_proto, const MHMenuRecord *sentinel)
+{
+    mh_u32 out=0;
+    copy_bytes(&g_maps_menu[out],title_proto,MH_MENU_STRIDE);
+    g_maps_menu[out++].v[M_TEXT]=(mh_u32)(void *)g_start_label;
+    /* The game's own START GAME row, as it was. */
+    copy_bytes(&g_maps_menu[out],&g_original_start_row,MH_MENU_STRIDE);
+    g_maps_menu[out].v[M_Y]=0x44u;
+    g_maps_menu[out++].v[M_TEXT]=(mh_u32)(void *)g_retail_label;
+    make_menu_link(&g_maps_menu[out++],row_proto,g_custom_label,0x56u,&custom_entered);
+    make_text_row(&g_maps_menu[out],row_proto,g_back_label,0x68u);
+    g_maps_menu[out].v[M_ACTION]=MH_MENU_RENDER_INIT;
+    g_maps_menu[out++].v[M_NEXT_STATE]=0u;
+    copy_bytes(&g_maps_menu[out],sentinel,MH_MENU_STRIDE);
+    return 1;
+}
+
+static int build_campaigns_menu(const MHMenuRecord *title_proto, const MHMenuRecord *row_proto, const MHMenuRecord *sentinel)
+{
+    mh_u32 out=0, i, y=0x44u;
+    scan_campaigns();
+    copy_bytes(&g_maps_menu[out],title_proto,MH_MENU_STRIDE);
+    g_maps_menu[out++].v[M_TEXT]=(mh_u32)(void *)g_custom_label;
+    if (!g_campaign_count) {
+        make_text_row(&g_maps_menu[out++],row_proto,g_no_campaigns_label,y);
+        y+=0x12u;
+    }
+    for (i=0;i<g_campaign_count && i<MH_MAPS_ON_ONE_PAGE;++i) {
+        make_text_row(&g_maps_menu[out],row_proto,g_campaign_names[i],y);
+        g_maps_menu[out].v[M_TYPE]=1u;
+        g_maps_menu[out++].v[M_IMMEDIATE]=(mh_u32)(void *)&campaign_selected;
+        y+=0x10u;
+    }
+    make_menu_link(&g_maps_menu[out++],row_proto,g_back_label,y+0x04u,&campaigns_back);
+    copy_bytes(&g_maps_menu[out],sentinel,MH_MENU_STRIDE);
+    return 1;
+}
+
 static int build_maps_menu(void)
 {
     MHMenuRecord title_proto, row_proto, sentinel;
     mh_u32 state4=0, i, out=0, y;
 
-    scan_maps();
+    if (!g_menu_dirty) return 1;
     if (!g_api->read_memory(MH_MENU_STATE_TABLE+4u*4u,&state4,4) || !state4 || state4==0xffffffffu)
         state4=MH_MENU_CHEATS_BASE;
     if (!read_record(state4,&title_proto)) return 0;
     if (!read_record(MH_MENU_ORIGINAL_MAIN+MH_MENU_STRIDE,&row_proto)) return 0;
     zero_bytes(&sentinel,sizeof(sentinel));
     sentinel.v[M_FLAGS]=0xffffu;
+    g_menu_dirty=0;
+    if (g_menu_mode==MH_MENU_MODE_START) return build_start_menu(&title_proto,&row_proto,&sentinel);
+    if (g_menu_mode==MH_MENU_MODE_CAMPAIGNS) return build_campaigns_menu(&title_proto,&row_proto,&sentinel);
+    scan_maps();
 
     copy_bytes(&g_maps_menu[out],&title_proto,MH_MENU_STRIDE);
     g_maps_menu[out].v[M_TEXT]=(mh_u32)(void *)g_maps_label;
@@ -2185,11 +2737,13 @@ static void MH_CDECL menu_render_hook(void)
                main-menu immediate callback. Normal MAPS entry arms earlier. */
             arm_maps_confirm_gate();
         }
+        if (state==MH_MAP_MENU_STATE && g_last_render_state!=MH_MAP_MENU_STATE) g_menu_dirty=1;
         g_last_render_state=state;
         if (state==0u && g_override_active) {
             clear_override();
             g_api->log("MH Maps Menu: returned to main menu; custom MAP override cleared");
         }
+        if (state==0u && g_campaign_active) campaign_clear();
         patch_menu_tables(state);
 
         if (state==MH_MAP_MENU_STATE &&
@@ -2323,6 +2877,8 @@ int MH_STDCALL MHMapsMenuSubsystemInit(const MHHostAPI *api)
 
     if (!guard_hud_percentage(api))
         api->log("MH Maps: HUD percentage guard not installed; custom maps on six themes may crash");
+    if (!hook_stats_dismiss(api))
+        api->log("MH Maps: statistics hook not installed; custom maps and campaigns continue into the retail campaign");
 
     clear_override();
     g_maps_confirm_armed=0;

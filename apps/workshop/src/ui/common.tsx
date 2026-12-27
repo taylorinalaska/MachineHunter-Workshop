@@ -42,7 +42,8 @@ export function TileCanvas({ game, level, tile, masked = false, size }: { game: 
     if (!tile) return;
     const rgba = game.level(level).palette.toRgba(tile, masked ? 0 : null);
     g.putImageData(new ImageData(rgba as Uint8ClampedArray<ArrayBuffer>, TILE_SIZE, TILE_SIZE), 0, 0);
-  }, [game, level, tile, masked]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [game, level, tile, masked, game.paletteVersion]);
   return <canvas ref={ref} className="pixel" width={TILE_SIZE} height={TILE_SIZE} style={size ? { width: size, height: size } : undefined} />;
 }
 

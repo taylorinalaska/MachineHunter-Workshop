@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CLASS_SEQUENCE, DOOR_STEPS, type MapProject, buildMhproject, compileProject, createProject, decodeBehavior, definitionClass, flagsOf, fromUtf8, maskOf, unzipStored, validateProject } from '../src/index.ts';
+import { CLASS_SEQUENCE, DOOR_STEPS, LOCK_EVENTS, type MapProject, buildMhproject, compileProject, createProject, decodeBehavior, definitionClass, flagsOf, fromUtf8, maskOf, unzipStored, validateProject } from '../src/index.ts';
 
 function room(): MapProject {
   const p = createProject({ name: 'Doors', baseLevel: 'MARS', width: 8, height: 8, tiles: [new Uint8Array(64 * 64), new Uint8Array(64 * 64)] });
@@ -113,14 +113,21 @@ describe('doors', () => {
     expect([pair(3, 5), pair(3, 6)]).toEqual([0, 0]);
   });
 
-  it('give the runtime the switches and the doors they open', () => {
+  it('lock until an event opens them, each with the channel of the first event that does', () => {
     const p = room();
     const b = p.groups[0].layers[0].behaviors;
-    b.set(at(p, 3, 3), { kind: 'door', lock: 6, tile: 1, facing: 'ns' });
-    b.set(at(p, 1, 1), { kind: 'switch', channel: 6 });
+    b.set(at(p, 3, 3), { kind: 'door', lock: LOCK_EVENTS, tile: 1, facing: 'ns' });
+    b.set(at(p, 5, 3), { kind: 'door', lock: LOCK_EVENTS, tile: 1, facing: 'ns' });
+    const open = (cells: { x: number; y: number }[]) => ({ id: p.nextId++, name: 'Open', enabled: true, repeat: false, when: [{ kind: 'start' as const }], conditions: [], actions: [{ kind: 'doors' as const, group: 0, layer: 0, cells }] });
+    p.events.push(open([]), open([{ x: 3, y: 3 }]));
     const manifest = JSON.parse(fromUtf8(unzipStored(buildMhproject(p).bytes).get('runtime/manifest.json')!));
-    expect(manifest.switches).toEqual([{ group: 0, layer: 0, x: 1, y: 1, channel: 6 }]);
-    expect(manifest.doors).toEqual([{ group: 0, layer: 0, x: 3, y: 3, lock: 6, axis: 1 }]);
+    // The second event opens the first door: channel 7. The other door no event opens gets the last channel.
+    expect(manifest.doors).toEqual([
+      { group: 0, layer: 0, x: 3, y: 3, lock: 7, axis: 1 },
+      { group: 0, layer: 0, x: 5, y: 3, lock: 31, axis: 1 },
+    ]);
+    expect(manifest.events[1].do[0]).toEqual({ kind: 'doors', group: 0, layer: 0, doors: [{ x: 3, y: 3, channel: 7 }] });
+    expect(validateProject(p).map((i) => i.message)).toContain('A locked door is not opened by any event.');
   });
 
   it('includes key-locked doors in runtime feedback even without switches', () => {
@@ -144,12 +151,12 @@ describe('doors', () => {
   it('are checked', () => {
     const p = room();
     const b = p.groups[0].layers[0].behaviors;
-    b.set(at(p, 3, 3), { kind: 'door', lock: 7, tile: 1, facing: 'ns' });
+    b.set(at(p, 3, 3), { kind: 'door', lock: LOCK_EVENTS, tile: 1, facing: 'ns' });
     b.set(at(p, 4, 4), { kind: 'door', lock: 3, tile: 1, facing: 'ns' });
     p.groups[0].layers[0].surfaces.set(at(p, 5, 5), { kind: 'block', height: 1, topTile: 1, sides: {}, pillar: false, floorTile: null });
     b.set(at(p, 5, 5), { kind: 'door', lock: 0, tile: 1, facing: 'ns' });
     const messages = validateProject(p).map((i) => i.message).join(' ');
-    expect(messages).toMatch(/no switch in the map opens it/);
+    expect(messages).toMatch(/locked door is not opened by any event/);
     expect(messages).toMatch(/needs key 3, but the map has no key 3/);
     expect(messages).toMatch(/cannot stand on a block/);
   });

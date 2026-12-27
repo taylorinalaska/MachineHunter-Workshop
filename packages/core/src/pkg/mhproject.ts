@@ -16,7 +16,8 @@
  * The runtime side of this contract lives in runtime/src/maps/.
  */
 import { type CompileOptions, CompileError, type CompiledMap, type Issue, compileProject } from '../authoring/compile.ts';
-import { type MapProject, SWITCH_CHANNEL_FIRST } from '../authoring/project.ts';
+import { type MapProject } from '../authoring/project.ts';
+import { doorChannels, doorGate } from '../authoring/events.ts';
 import { deserializeProject, serializeProject } from '../authoring/serialize.ts';
 import { BRIEFING_IMAGE_HEIGHT, BRIEFING_IMAGE_WIDTH, decodeBmp } from '../gfx/bmp.ts';
 import { check, crc32 } from '../util/binary.ts';
@@ -74,7 +75,20 @@ function runtimeManifest(project: MapProject, compiled: CompiledMap, files: Reco
     files[file] = t.sprite.data;
     sprites[String(t.sprite.slot)] = file;
   }
+  for (const b of project.borrowedSprites) {
+    if (sprites[String(b.slot)]) continue;
+    const file = `runtime/sprites/${b.slot}.b`;
+    files[file] = b.data;
+    sprites[String(b.slot)] = file;
+  }
   if (Object.keys(sprites).length) assets.sprites = sprites;
+  if (project.palette) {
+    files['runtime/level.plt'] = project.palette.plt;
+    files['runtime/level.brt'] = project.palette.brt;
+    assets.plt = 'runtime/level.plt';
+    assets.brt = 'runtime/level.brt';
+  }
+  if (project.soundSet.length) manifest.sound_set = project.soundSet;
   const overrides = project.customTypes
     .filter((t) => t.health !== null || t.speed !== 100 || t.fireRate !== 100 || t.damage !== 100 || t.animations?.length)
     .map((t) => ({
@@ -86,33 +100,43 @@ function runtimeManifest(project: MapProject, compiled: CompiledMap, files: Reco
       ...(t.animations?.length ? { animations: t.animations.map((a) => ({ record: a.record, base: a.base, span: a.span, start: a.start, ticks: a.ticks, mode: a.mode, reversed: a.reversed ? 1 : 0 })) } : {}),
     }));
   if (overrides.length) manifest.entity_overrides = overrides;
-  // Switches, and the doors they open, are run by the runtime: cells within their layer.
-  const switches: { group: number; layer: number; x: number; y: number; channel: number }[] = [];
+  // Doors are watched by the runtime (they open on approach); a locked door's lock is the channel events unlock.
+  const channels = doorChannels(project);
   const doors: { group: number; layer: number; x: number; y: number; lock: number; axis: number }[] = [];
   project.groups.forEach((group, g) =>
     group.layers.forEach((layer, l) => {
       for (const [index, b] of layer.behaviors) {
-        const at = { group: g, layer: l, x: index % layer.width, y: Math.floor(index / layer.width) };
-        if (b.kind === 'switch') switches.push({ ...at, channel: b.channel });
-        else if (b.kind === 'door') doors.push({ ...at, lock: b.lock, axis: b.facing === 'ns' ? 1 : 2 });
+        const x = index % layer.width;
+        const y = Math.floor(index / layer.width);
+        if (b.kind === 'door') doors.push({ group: g, layer: l, x, y, lock: doorGate(channels, g, l, x, y, b.lock), axis: b.facing === 'ns' ? 1 : 2 });
       }
     }),
   );
-  if (switches.length) {
-    manifest.switches = switches;
-  }
   if (doors.length) manifest.doors = doors;
-  // What the pads do besides opening doors.
-  const triggers = compiled.triggers.filter((t) => t.actions.length);
-  if (triggers.length) {
-    manifest.triggers = triggers.map((t) => ({
-      channel: t.channel,
-      once: t.once ? 1 : 0,
-      actions: t.actions.map((a) => {
-        if (a.kind !== 'effect') return a;
-        const effect = project.effects.find((f) => f.id === a.effect);
-        check(effect, 'A trigger plays an effect that is not in the project');
-        return { kind: 'effect', group: a.group, layer: 0, x: a.x, y: a.y, z: a.z, particles: effect.particles.map((p) => ({ fx: p.fx, spread: Math.round(p.spread) })) };
+  // The map's events. Effects carry their particles; the map's own sounds are WAV files of the package.
+  if (compiled.events.length) {
+    manifest.events = compiled.events.map((e) => ({
+      name: e.name.slice(0, 40),
+      enabled: e.enabled ? 1 : 0,
+      repeat: e.repeat ? 1 : 0,
+      when: e.when,
+      if: e.conditions,
+      do: e.actions.map((a) => {
+        if (a.kind === 'effect') {
+          const effect = project.effects.find((f) => f.id === a.effect);
+          check(effect, 'An event plays an effect that is not in the project');
+          return { kind: 'effect', group: a.group, x: a.x, y: a.y, z: a.z, particles: effect.particles.map((p) => ({ fx: p.fx, spread: Math.round(p.spread) })) };
+        }
+        if (a.kind === 'sound' && a.sound !== null) {
+          const sound = project.sounds.find((p) => p.id === a.sound);
+          check(sound, 'An event plays a sound that is not in the project');
+          const file = `runtime/sounds/${sound.id}.wav`;
+          files[file] = sound.wav;
+          return { kind: 'sound', file };
+        }
+        if (a.kind === 'sound') return { kind: 'sound', retail: a.retail };
+        if (a.kind === 'message' || a.kind === 'countdown') return { ...a, ...(a.kind === 'message' ? { text: runtimeSafeText(a.text).toUpperCase() } : { label: runtimeSafeText(a.label).toUpperCase() }) };
+        return a;
       }),
     }));
   }

@@ -28,16 +28,8 @@
 typedef void (__cdecl *PFN_OpenSequence)(mh_u32 cell, mh_u32 layer, const mh_i32 *position);
 typedef void (__cdecl *PFN_DestroyCell)(mh_u32 cell, mh_u32 layer, const mh_i32 *position);
 
-static const MHSwitch *g_switches;
-static mh_u32 g_switch_count;
 static const MHSwitchDoor *g_doors;
 static mh_u32 g_door_count;
-static MHTrigger *g_triggers;
-static mh_u32 g_trigger_count;
-static const MHTriggerAction *g_actions;
-static mh_u32 g_action_count;
-/* The switch the player stood on at the last update, so a switch acts once per step onto it. */
-static mh_u32 g_on=0xFFFFFFFFu;
 static mh_u32 g_collected_keys;
 static mh_u8 g_door_axis[MH_MAX_SWITCH_DOORS];
 static mh_u32 g_feedback_door=0xFFFFFFFFu;
@@ -45,20 +37,10 @@ static mh_u32 g_feedback_door=0xFFFFFFFFu;
 void MHSwitchesResetKeys(void) { mh_u32 i; g_collected_keys=0; g_feedback_door=0xFFFFFFFFu; for(i=0;i<MH_MAX_SWITCH_DOORS;++i)g_door_axis[i]=0; }
 void MHSwitchesRevokeKeys(mh_u32 mask) { g_collected_keys&=~mask; }
 
-void MHSwitchesArm(const MHSwitch *switches, mh_u32 switch_count, const MHSwitchDoor *doors, mh_u32 door_count,
-                   MHTrigger *triggers, mh_u32 trigger_count, const MHTriggerAction *actions, mh_u32 action_count)
+void MHSwitchesArm(const MHSwitchDoor *doors, mh_u32 door_count)
 {
-    mh_u32 i;
-    g_switches=switches;
-    g_switch_count=switch_count>MH_MAX_SWITCHES ? MH_MAX_SWITCHES : switch_count;
     g_doors=doors;
     g_door_count=door_count>MH_MAX_SWITCH_DOORS ? MH_MAX_SWITCH_DOORS : door_count;
-    g_triggers=triggers;
-    g_trigger_count=trigger_count>MH_MAX_TRIGGERS ? MH_MAX_TRIGGERS : trigger_count;
-    g_actions=actions;
-    g_action_count=action_count>MH_MAX_TRIGGER_ACTIONS ? MH_MAX_TRIGGER_ACTIONS : action_count;
-    for (i=0;i<g_trigger_count;++i) g_triggers[i].fired=0;
-    g_on=0xFFFFFFFFu;
     MHSwitchesResetKeys();
 }
 
@@ -104,48 +86,64 @@ static void open_door(const MHHostAPI *api, const MHSwitchDoor *d)
 #endif
 }
 
+int MHMapOpenDoor(const MHHostAPI *api, mh_u32 group, mh_u32 layer, mh_u32 x, mh_u32 y)
+{
+    MHSwitchDoor d;
+    d.group=group; d.layer=layer; d.x=x; d.y=y; d.lock=0; d.axis=0;
+    open_door(api,&d);
+    return 1;
+}
+
+mh_u32 MHMapCellDefinition(const MHHostAPI *api, mh_u32 group, mh_u32 layer, mh_u32 x, mh_u32 y)
+{
+    mh_u32 lp=0,cell=0;
+    mh_u16 word=0;
+    mh_i32 position[3];
+    if (!locate_cell(api,group,layer,x,y,&lp,&cell,position) || !api->read_memory(cell,&word,2)) return 0xFFFFFFFFu;
+    return word&0x7FFu;
+}
+
 /* Break a cell as a shot would, if it is (still) destructible. */
-static void break_cell(const MHHostAPI *api, const MHTriggerAction *a)
+int MHMapBreakCell(const MHHostAPI *api, mh_u32 group, mh_u32 layer, mh_u32 x, mh_u32 y)
 {
     mh_u32 lp=0,cell=0,table=0;
     mh_u16 word=0,flags=0;
     mh_i32 position[3];
-    if (!locate_cell(api,a->group,a->layer,a->x,a->y,&lp,&cell,position)) return;
-    if (!api->read_memory(cell,&word,2) || !api->read_memory(MH_DEFINITION_META,&table,4) || !table) return;
-    if (!api->read_memory(table+(word&0x7FFu)*8u,&flags,2) || !(flags&MH_FLAG_DESTRUCTIBLE)) return;
+    if (!locate_cell(api,group,layer,x,y,&lp,&cell,position)) return 0;
+    if (!api->read_memory(cell,&word,2) || !api->read_memory(MH_DEFINITION_META,&table,4) || !table) return 0;
+    if (!api->read_memory(table+(word&0x7FFu)*8u,&flags,2) || !(flags&MH_FLAG_DESTRUCTIBLE)) return 0;
     word&=0x7FFu;
     api->write_memory(cell,&word,2);
     ((PFN_DestroyCell)MH_VA_DESTROY_CELL)(cell,lp,position);
+    return 1;
 }
 
-/* Enable and spawn the map object at a position, if it is there. */
-static void reveal(const MHHostAPI *api, const MHAPI *mh, const MHTriggerAction *a)
+void MHMapGrantChannel(const MHHostAPI *api, mh_u32 channel)
 {
-    mh_u32 j,n=mh->map.object_count(a->group,a->layer);
-    for (j=0;j<n;++j) {
-        MHMapObject handle=mh->map.object_at(a->group,a->layer,j);
-        MHMapObjectState o;
-        if (!handle || !mh->map.object_get(handle,&o)) continue;
-        if (o.map_type!=a->value || o.position.x/65536L!=(mh_i32)a->x || o.position.y/65536L!=(mh_i32)a->y) continue;
-        mh->map.object_set_enabled(handle,1);
-        api->log(mh->map.object_spawn(handle) ? "MH Maps: a trigger revealed an entity" : "MH Maps: a trigger enabled an entity; it appears when the player comes near");
-        return;
-    }
-    api->log("MH Maps: a trigger's entity to reveal is not in the map");
+    mh_u32 mask=0;
+    if (channel<1u || channel>31u) return;
+    api->read_memory(MH_ACCESS_MASK,&mask,4);
+    mask|=1u<<(channel-1u);
+    api->write_memory(MH_ACCESS_MASK,&mask,4);
+    if (channel<=5u) g_collected_keys|=1u<<(channel-1u);
 }
 
-static void run_trigger(const MHHostAPI *api, const MHAPI *mh, MHTrigger *t)
+void MHMapTakeKey(const MHHostAPI *api, mh_u32 key)
 {
-    mh_u32 i;
-    if (t->once && t->fired) return;
-    t->fired=1;
-    for (i=t->first;i<t->first+t->count && i<g_action_count;++i) {
-        const MHTriggerAction *a=&g_actions[i];
-        if (a->kind==MH_TRIGGER_BREAK) break_cell(api,a);
-        else if (a->kind==MH_TRIGGER_CELL) mh->map.cell_set_definition(a->group,a->layer,a->x,a->y,(mh_u16)a->value);
-        else if (a->kind==MH_TRIGGER_EFFECT) MHEffectBurst(&a->effect);
-        else if (a->kind==MH_TRIGGER_REVEAL) reveal(api,mh,a);
-    }
+    mh_u32 mask=0;
+    if (key<1u || key>5u) return;
+    g_collected_keys&=~(1u<<(key-1u));
+    api->read_memory(MH_ACCESS_MASK,&mask,4);
+    mask&=~(1u<<(key-1u));
+    api->write_memory(MH_ACCESS_MASK,&mask,4);
+}
+
+int MHMapHasChannel(const MHHostAPI *api, mh_u32 channel)
+{
+    mh_u32 mask=0;
+    if (channel<1u || channel>31u) return 0;
+    api->read_memory(MH_ACCESS_MASK,&mask,4);
+    return (mask&(1u<<(channel-1u)))!=0u;
 }
 
 /* Native contact requires entering the panel cell, which larger possessed
@@ -205,28 +203,7 @@ void MHSwitchesFrame(const MHHostAPI *api)
 {
     const MHAPI *mh=MHAPIGet();
     MHCellState here;
-    mh_u32 i,j,on=0xFFFFFFFFu;
-    if ((!g_switch_count&&!g_door_count) || !mh || !mh->map.loaded()) return;
+    if (!g_door_count || !mh || !mh->map.loaded()) return;
     if (!mh->map.entity_cell(mh->entities.player(),&here)) return;
     key_doors_frame(api,mh,&here);
-    if(!g_switch_count)return;
-    for (i=0;i<g_switch_count;++i) {
-        const MHSwitch *s=&g_switches[i];
-        if (s->group==here.group && s->layer==here.layer && s->x==here.x && s->y==here.y) { on=i; break; }
-    }
-    if (on==g_on) return;
-    g_on=on;
-    if (on==0xFFFFFFFFu) return;
-    {
-        const MHSwitch *s=&g_switches[on];
-        mh_u32 mask=0;
-        api->read_memory(MH_ACCESS_MASK,&mask,4);
-        mask|=1u<<(s->channel-1u);
-        api->write_memory(MH_ACCESS_MASK,&mask,4);
-        for (j=0;j<g_door_count;++j)
-            if (g_doors[j].lock==s->channel && g_doors[j].group==here.group) open_door(api,&g_doors[j]);
-        for (j=0;j<g_trigger_count;++j)
-            if (g_triggers[j].channel==s->channel) run_trigger(api,mh,&g_triggers[j]);
-        api->log("MH Maps: a switch was used");
-    }
 }

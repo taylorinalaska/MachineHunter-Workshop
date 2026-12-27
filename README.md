@@ -1,28 +1,12 @@
 # Machine Hunter Workshop v0.1
-<img src="screenshots/3.jpg" width="260" alt="Machine Hunter"><img src="screenshots/1.jpg" width="260" alt="Machine Hunter"><img src="screenshots/bg1.jpg" width="260" alt="Machine Hunter">
 
 A map editor and modding toolkit for the 1997 Windows version of **Machine Hunter**. Build maps, edit entities, browse game assets and launch your creations in the original game engine.
 
-- Detailed map editor
-- in-game diagnostic menu
-- 2x 'HD' rendering capabilities (running at least at native asset resolutions, then upscaled)
-- use custom textures and sounds in the Workshop
-- tons of free bugs
-
-There are bugs. Stupid ones.
-Known bugs:
-- setting a trigger manually doesn't seem to work properly. not fully tested
-- assets rendered 2 layers above the player, created in the editor specifically, pop in and out sometimes
-- retail map hard-coded missions persist through custom missions
-Untested, likely to be buggy:
-- entity creator
-- effect creator is pretty bare bones
 ## Download
 
 Download **MachineHunter-Workshop-v0.1-windows-x64.zip** from this repository's Releases page. Extract the entire ZIP into a writable folder, such as `C:/Games/MachineHunterWorkshop`. Do not run it inside the ZIP or extract it over your original game installation.
 
 You need Windows 10/11 **64-bit**, a modern browser with WebGL, and your own copy of the original Windows game. The release includes its application runtime and built mods: **no Node.js, npm, Visual Studio or internet connection is needed to install or run it**. GitHub's automatic Source code downloads are for developers; use the Windows release ZIP to run Workshop.
-
 
 ## First-time setup
 
@@ -44,8 +28,6 @@ You need Windows 10/11 **64-bit**, a modern browser with WebGL, and your own cop
 
 Workshop and Play offer setup automatically if files are missing. Rerun Setup.bat to repair the copied game files. Keep the Workshop console open while editing; closing it stops the local server.
 
-<img src="screenshots/git2.png" width="600" alt="map editor">
-<img src="screenshots/git1.png" width="600" alt="map editor">
 ### Supported game version
 
 v0.1 requires the **unmodified 699,904-byte Windows retail MACHHUNT.EXE**. Setup validates its SHA-256:
@@ -60,7 +42,7 @@ Other regional, demo or previously patched executables are unsupported. If your 
 
 1. Choose **New map** and select a theme.
 2. Draw a room and place a player start from Entities.
-3. Add floors, walls, blocks, ramps and scenery. Adjust selected items in the inspector. Use interactive tools for doors, keys, triggers, teleporters and exits.
+3. Add floors, walls, blocks, ramps and scenery. Adjust selected items in the inspector. Use the Interactive tool for doors, keys, teleporters and exits, and the Events tool for the map's logic.
 4. Save your map as a **.mhproject** file.
 5. Press **Save & Play** / **Play** to build and launch it. Close an already running game before launching another copy.
 
@@ -71,14 +53,74 @@ Save projects wherever you choose. Autosaves are separate copies in `projects/au
 ## Included tools
 
 - Map builder: rooms, floors and walls, see-through textures, blocks and adjustable pillars, ramps, lighting, scenery and custom props.
-- Touch/key/trigger doors, five keycards, breakables, teleporters, exits and hazards.
+- Doors (touch, key, or locked until an event), five keycards, breakables, teleporters, exits and hazards.
+- Events: one list of the map's logic, with triggers, conditions and actions.
+- Campaigns: maps played in order, from START GAME → CUSTOM in the game.
 - Animated entities, paths, friendly characters and per-map custom enemies.
 - Asset browser for your own game's textures, sprites, pictures and sounds.
 - Mod Menu, HD Rendering, Controls, Free Camera, Skip Intros and Developer Tools.
 
 To make mods, see [docs/MODDING.md](docs/MODDING.md).
 
-<img src="screenshots/git3.png" width="600" alt="map editor"><img src="screenshots/git4.png" width="300" alt="map editor">
+## Capabilities and limits
+
+What Workshop can do today, what the engine still holds fixed, and what is missing before Workshop can build a whole **new game** on the Machine Hunter engine. A new game keeps the engine's player and enemy movement, AI, weapons, animation, physics and rendering, but replaces everything a player sees and hears.
+
+### What you can make today
+
+**Maps**
+- Up to 3 areas per map, joined by teleporters. Each area holds stacked layers of up to 128×128 cells.
+- Rooms, floors, split floors, walls (straight, diagonal, low or full height), blocks and pillars, ramps between layers, per-cell lighting.
+- See-through floors and walls (glass and grates: color 0 of the tile is transparent).
+- Scenery taken from the theme level, plus custom props built from boxes, wedges, pyramids, roofs, cylinders and cones, with presets.
+- Imported textures: any picture is converted to the theme's palette and cut into 64×64 tiles, up to 1,024 tiles per map (the original game holds 128).
+
+**Interactive**
+- Doors that rise, slide or sink. They open on touch, with one of five keys, or stay locked until an event opens them, and use the game's own door sound.
+- Breakables that turn to rubble or into a broken version of themselves (cracked walls, shattering windows), with the game's destruction effects.
+- Events, edited in one place. An event runs when any of its triggers happens: the level starts, time passes, the player steps on cells, cells are destroyed, entities are killed or picked up, or another event runs. It checks conditions (keys, counters, other events) and then runs its actions in order: open doors, break or retexture cells, play effects and sounds, reveal hidden entities, show messages, give or take keys, count, wait, run or switch events, start a countdown, open the exit, win or lose. Presets cover switches, ambushes, kill or collect to win, and time limits.
+- Teleporters, exits and damage floors.
+
+**Characters**
+- Every retail entity type can be placed, with paths (back and forth, loop, wander zone) and behaviors.
+- Friendly characters, which can follow the player.
+- Custom enemies: a retail type made over for one map, with its own name, health, speed, fire rate and damage (robots), recolored or repainted sprites, extra frames, and retimed animations.
+- Custom effects mixed from the game's particles. Ambient sounds from your own WAV files.
+
+**Presentation**
+- Each map can have its own briefing title, text and picture.
+- Retail sound samples can be replaced by WAV files of the same name (mods).
+- HD Rendering (up to 640×480, any window size, fullscreen), rebindable controls, and Lua or C mods through the SDK.
+
+### What is still tied to the retail game
+
+| Area | Limit today |
+| --- | --- |
+| Theme | Every map borrows one retail level as its theme: its palette, its tile set, the sprites it loads, its music. Entities whose sprites the theme does not load are invisible ("other theme" in the Entities list). |
+| Scenery | Retail props come from the theme level only. Custom props turn in quarter turns only. |
+| Palette | Each map uses its theme's palette and lighting tables. The runtime can load a package's own palette, light and remap tables, but Workshop has no palette editor. |
+| Missions | A map's goals are its events (win, lose, open the exit, countdowns). The theme's own mission, such as destroying a share of the robots or a level's hard-coded objective, applies only with the "Theme's mission goals" exit rule. The end-of-level statistics screen is still the game's. |
+| Campaign | Custom maps are played one at a time from the MAPS menu. The retail campaign order, its save slots and its debriefings cannot be replaced. |
+| Startup and menus | The startup movies (MGM, EURO, INTRO1), the title movie, the main-menu pictures and the menu music are the retail ones. They can only be skipped. |
+| Music | Music plays through the game's internal backend. Which song a level plays has not been traced yet, so it cannot be chosen per map. |
+| Entities | No new entity types: a custom enemy replaces how one retail type looks and plays in that map, so one map cannot hold two variants of the same type. Weapons, projectiles and death effects are not editable. |
+| Imported pictures | Pictures are converted to the theme's palette, and their transparency is ignored. |
+| Engine budgets | 2,048 cell definitions and 320 KB of map data per map, about 2,000 faces drawn per frame, about 200 corners per custom prop, 64 events, 512 event actions and 32 running waits per map. |
+
+### What a whole new game needs
+
+These are listed in rough order of how much they unlock. Each is marked by how far the groundwork already goes.
+
+1. **A game package instead of a single map.** One file holding several maps, their shared assets, and an order to play them in, installed as a new game rather than under MAPS. *Groundwork:* maps already install as runtime packages with their own manifest, terrain, sprites, sounds and briefing.
+2. **Every asset in every map.** *Done in part:* tiles, props and entities of every retail level can be used in any map (From, in the tile, prop and entity lists), remapped to the map's palette; an entity's sprites go into their runtime slots. Still missing: two entities that need the same slot with different sprites cannot share a map, and an entity's sounds still come from the theme's sound list.
+3. **Palettes.** *Done in part:* Map → Colors changes the level's own 112 colors (source colors 48..159), each with a color chooser; the map ships a regenerated .PLT and .BRT, so every light level follows while the HUD, objects and sprites keep the theme's colors. The editor draws the map in its colors. Still missing: a palette built from scratch.
+4. **Missions of your own.** Goals chosen per map (destroy these entities, collect these items, reach the exit, survive a time limit), the exit opening when they are met, and an end-of-level screen. *Done in part:* events win, lose, count down, open the exit and watch kills, pickups and places, and a map's exit can wait for events instead of the theme's mission. Still missing: an end-of-level screen of the map's own.
+5. **A campaign.** *Done in part:* campaigns of your own (Home → Campaigns) play their maps in order under START GAME → CUSTOM, each with its own briefing, and return to the main menu at the end. Still missing: progress kept between sessions, debriefings, and cutscenes, which are MP4 videos and need an MP4 player that downscales to the game's resolution. Until then, campaign videos are skipped.
+6. **Startup and front end.** Replace or add startup movies and the title movie, which needs an encoder for the game's ETV movie format. Replace the main-menu pictures, menu text and menu music. *Groundwork:* the startup sequence and its movie table are traced, and the runtime already substitutes game resources from packages.
+7. **Music.** Trace how the internal backend picks a song, then let a map or a menu choose its own music from WAV or OGG files.
+8. **New entity types.** Add types to the engine's entity table, so a map can hold several variants of one enemy, each with its own weapon, projectile, death effect and behavior. *Groundwork:* entity descriptors, body forms and animation records are decoded.
+9. **Sound sets.** *Done:* Map → Sounds lists the game sounds a map loads besides the theme's own list; any level's sounds can be added. Borrowing an entity adds its level's sounds there.
+10. **More interactivity.** Switches you shoot, walls that break in stages, breakables that release enemies (the game supports this natively), and secrets.
 
 ## Troubleshooting
 
@@ -96,8 +138,6 @@ To make mods, see [docs/MODDING.md](docs/MODDING.md).
 ## Updating or removing
 
 Extract future releases into a new folder, keep your .mhproject files and custom mods backed up, and run Setup for the new release. To uninstall, close Workshop and the game, back up your work, and delete the extracted folder. The original game installation is unaffected.
-
-<img src="screenshots/git5.png" width="300" alt="map editor"><img src="screenshots/git6.png" width="300" alt="map editor">
 
 ## Source and license
 

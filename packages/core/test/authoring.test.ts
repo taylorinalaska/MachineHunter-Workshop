@@ -240,7 +240,7 @@ describe('block face visibility during compilation', () => {
     l.behaviors.set(3*12+4,{kind:'breakable',toughness:10,effect:0,leaves:0});
     expect(faces(p)).toBe(5);
     l.behaviors.delete(3*12+4);
-    p.triggers.push({name:'Break neighbor',channel:6,once:true,actions:[{kind:'break',group:0,layer:0,x:4,y:3}]});
+    p.events.push({id:99,name:'Break neighbor',enabled:true,repeat:false,when:[{kind:'start'}],conditions:[],actions:[{kind:'break',group:0,layer:0,cells:[{x:4,y:3}]}]});
     expect(faces(p)).toBe(5);
   });
   it('keeps faces behind narrow, shorter or see-through neighbors', () => {

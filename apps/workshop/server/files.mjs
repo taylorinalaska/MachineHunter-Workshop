@@ -26,6 +26,9 @@ export function createFiles({ projectsDir, HttpError, showDialog }) {
 
   const key = (path) => resolve(path).toLowerCase();
   const isMap = (path) => extname(path).toLowerCase() === '.mhproject';
+  const isVideo = (path) => extname(path).toLowerCase() === '.mp4';
+  /** Lower-cased full paths of videos picked this session, which may be copied into a mod. */
+  const videos = new Set();
 
   async function readRecent() {
     try {
@@ -63,7 +66,7 @@ export function createFiles({ projectsDir, HttpError, showDialog }) {
   }
 
   /** The Windows Open or Save As dialog, in front of every window. Resolves to the picked path, or null. */
-  function dialog(kind, { directory, name, title }) {
+  function dialog(kind, { directory, name, title, filter }) {
     if (process.platform !== 'win32') throw new HttpError(501, 'The file dialogs need Windows');
     if (dialogOpen) throw new HttpError(409, 'A file dialog is already open');
     const script = `
@@ -89,7 +92,7 @@ if ($env:MH_DLG_KIND -eq 'save') {
   $d = New-Object System.Windows.Forms.OpenFileDialog
   $d.CheckFileExists = $true
 }
-$d.Filter = 'Machine Hunter maps (*.mhproject)|*.mhproject|All files (*.*)|*.*'
+$d.Filter = if ($env:MH_DLG_FILTER) { $env:MH_DLG_FILTER } else { 'Machine Hunter maps (*.mhproject)|*.mhproject|All files (*.*)|*.*' }
 $d.Title = $env:MH_DLG_TITLE
 if ($env:MH_DLG_DIR -and (Test-Path -LiteralPath $env:MH_DLG_DIR)) { $d.InitialDirectory = $env:MH_DLG_DIR }
 $result = $d.ShowDialog($owner)
@@ -97,7 +100,7 @@ $owner.Close()
 if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }
 `;
     const encoded = Buffer.from(script, 'utf16le').toString('base64');
-    const env = { ...process.env, MH_DLG_KIND: kind, MH_DLG_DIR: directory ?? '', MH_DLG_NAME: name ?? '', MH_DLG_TITLE: title ?? '' };
+    const env = { ...process.env, MH_DLG_KIND: kind, MH_DLG_DIR: directory ?? '', MH_DLG_NAME: name ?? '', MH_DLG_TITLE: title ?? '', MH_DLG_FILTER: filter ?? '' };
     dialogOpen = true;
     return new Promise((done, fail) => {
       execFile('powershell.exe', ['-NoProfile', '-STA', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { env, windowsHide: true, timeout: 30 * 60 * 1000, encoding: 'utf8' }, (error, stdout) => {
@@ -144,6 +147,13 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write(
   }
 
   return {
+    /** A video picked in the video dialog this session, as a full path; otherwise refused. */
+    video(path) {
+      if (typeof path !== 'string' || !path) throw new HttpError(400, 'No video named');
+      const full = resolve(path);
+      if (!isVideo(full) || !videos.has(key(full))) throw new HttpError(403, 'Pick the video in the Add a video dialog first');
+      return full;
+    },
     async handle(route, method, url, req, res, { readBody, sendJson, sendFile }) {
       if (route[0] === 'dialog' && method === 'GET') {
         if (!pendingDialog || route[1] !== pendingDialog.id) throw new HttpError(404, 'File dialog not found');
@@ -155,6 +165,7 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write(
       if (route[0] === 'dialog' && method === 'POST') {
         if (pendingDialog && !pendingDialog.result && !pendingDialog.error) throw new HttpError(409, 'A file dialog is already open');
         const kind = route[1] === 'save' ? 'save' : 'open';
+        const video = route[1] === 'video';
         const recent = await readRecent();
         const suggested = url.searchParams.get('path');
         const directory = suggested ? dirname(resolve(suggested)) : recent[0] ? dirname(recent[0]) : projectsDir;
@@ -163,7 +174,14 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write(
         // Browsers and local servers can time out an idle dialog request.
         const job = { id: randomUUID(), result: null, error: null };
         pendingDialog = job;
-        void Promise.resolve().then(() => (showDialog ?? dialog)(kind, { directory, name, title: kind === 'save' ? 'Save map as' : 'Open map' })).then((picked) => {
+        const options = video ? { directory, name: '', title: 'Add a video', filter: 'Videos (*.mp4)|*.mp4' } : { directory, name, title: kind === 'save' ? 'Save map as' : 'Open map' };
+        void Promise.resolve().then(() => (showDialog ?? dialog)(kind, options)).then((picked) => {
+          if (video) {
+            if (picked && !isVideo(picked)) throw new HttpError(400, 'Videos are .mp4 files');
+            if (picked) videos.add(key(picked));
+            job.result = { path: picked };
+            return;
+          }
           if (picked && !isMap(picked)) throw new HttpError(400, 'Maps are .mhproject files');
           if (picked) allowed.add(key(picked));
           job.result = { path: picked };

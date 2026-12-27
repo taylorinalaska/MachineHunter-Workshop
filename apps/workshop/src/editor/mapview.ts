@@ -10,7 +10,7 @@ import { type CellDefinition, CLASS_EXIT, CLASS_HAZARD, CLASS_HAZARD_SWITCHABLE,
 import * as THREE from 'three';
 import type { GameData } from '../game/gamedata.ts';
 import { projectLooks, typeName } from '../game/looks.ts';
-import { lockLabel, triggerName } from './doors.ts';
+import { lockLabel } from './doors.ts';
 import { modalOpen } from '../ui/common.tsx';
 import type { Selection, ViewOptions } from '../state/editor.ts';
 import { type EffectSource, EffectsLayer, type LightFlash, customEmitterSpec, isEffectEntity } from './effects.ts';
@@ -49,7 +49,7 @@ export interface Ghost {
   /** Cell geometry to preview see-through at layer cells: a door panel, a ramp, a prop. */
   shapes?: { definition: CellDefinition; x: number; y: number }[];
   shapeColor?: number;
-  /** Cells to mark each in its own color (a trigger's pads and targets). */
+  /** Cells to mark each in its own color (an event's places). */
   marks?: { x: number; y: number; color: number }[];
 }
 
@@ -132,6 +132,7 @@ export class MapView {
   private tileCount = 0;
   private paletteTexture: THREE.DataTexture | null = null;
   private paletteLevel = '';
+  private paletteVersion = -1;
   private readonly layerMeshes: THREE.Mesh[] = [];
   private readonly spriteTextures = new Map<string, THREE.Texture>();
   private readonly entityMeshes = new Map<number, THREE.Mesh>();
@@ -226,7 +227,8 @@ export class MapView {
       this.builtRevision = -1;
       this.tileCount = -1;
     }
-    if (this.paletteLevel !== project.baseLevel) {
+    if (this.paletteLevel !== project.baseLevel || this.paletteVersion !== this.game.paletteVersion) {
+      this.paletteVersion = this.game.paletteVersion;
       this.paletteTexture?.dispose();
       this.paletteTexture = makePaletteTexture(this.game.level(project.baseLevel).palette);
       this.paletteLevel = project.baseLevel;
@@ -754,13 +756,12 @@ export class MapView {
         const meta = composer.definitions[id].meta;
         const cls = definitionClass(meta);
         const placed = layer.behaviors.get(i);
-        const kind = cls === CLASS_TELEPORTER ? 'teleporter' : cls === CLASS_EXIT ? 'exit' : cls === CLASS_HAZARD || cls === CLASS_HAZARD_SWITCHABLE ? 'hazard' : cls === CLASS_SEQUENCE ? 'door' : placed?.kind === 'switch' ? 'switch' : isDestructible(meta) ? 'destructible' : null;
+        const kind = cls === CLASS_TELEPORTER ? 'teleporter' : cls === CLASS_EXIT ? 'exit' : cls === CLASS_HAZARD || cls === CLASS_HAZARD_SWITCHABLE ? 'hazard' : cls === CLASS_SEQUENCE ? 'door' : isDestructible(meta) ? 'destructible' : null;
         if (!kind) continue;
         const x = layer.originX + (i % layer.width);
         const z = layer.originY + Math.floor(i / layer.width);
         const y = index + 0.02;
-        if (placed?.kind === 'door' && placed.lock) labels.push({ text: lockLabel(placed.lock, this.state!.project).replace('Opens with', 'needs').replace('Needs', 'needs'), x: x + 0.5, y: index, z: z + 0.5 });
-        if (placed?.kind === 'switch') labels.push({ text: triggerName(this.state!.project, placed.channel), x: x + 0.5, y: index, z: z + 0.5 });
+        if (placed?.kind === 'door' && placed.lock) labels.push({ text: lockLabel(placed.lock).toLowerCase(), x: x + 0.5, y: index, z: z + 0.5 });
         quads[kind].push(x, y, z, x + 1, y, z, x + 1, y, z + 1, x, y, z + 1);
         if (kind === 'teleporter') {
           const b = decodeBehavior(meta);
@@ -775,6 +776,19 @@ export class MapView {
         }
       }
     });
+    // Cells the player steps on to run an event, named after it.
+    for (const e of project.events)
+      for (const w of e.when) {
+        const layer = w.kind === 'enter' && w.group === here ? group.layers[w.layer] : undefined;
+        if (!layer || w.kind !== 'enter') continue;
+        w.cells.forEach((c, i) => {
+          const x = layer.originX + c.x;
+          const z = layer.originY + c.y;
+          const y = w.layer + 0.02;
+          quads.switch.push(x, y, z, x + 1, y, z, x + 1, y, z + 1, x, y, z + 1);
+          if (i === 0) labels.push({ text: e.name, x: x + 0.5, y: w.layer, z: z + 0.5 });
+        });
+      }
     // Teleporters in other areas that lead here.
     project.groups.forEach((other, g) => {
       if (g === here) return;

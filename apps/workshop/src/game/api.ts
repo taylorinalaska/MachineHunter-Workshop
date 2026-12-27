@@ -30,6 +30,19 @@ export type AutosaveTarget = { for: string } | { name: string };
 const target = (t: AutosaveTarget) => ('for' in t ? `for=${encode(t.for)}` : `name=${encode(t.name)}`);
 
 /** A folder under game/mods as it is on disk. `manifest` is the parsed mod.json, not yet checked. */
+/** campaign.json: the maps and videos of a campaign, in order. `source` is where a step came from, for rebuilding. */
+export interface CampaignFile {
+  format: 1;
+  name: string;
+  steps: ({ map: string; source?: string } | { video: string; source?: string })[];
+}
+
+export interface InstalledCampaign {
+  mod: string;
+  folder: string;
+  campaign: CampaignFile;
+}
+
 export interface InstalledMod {
   id: string;
   manifest: unknown;
@@ -80,6 +93,14 @@ export const api = {
   saveModSettings: (text: string) => json('mod-settings', { method: 'PUT', body: text }),
   /** Start the game; with `map`, go straight into that installed map instead of the menus. */
   launch: (map?: { mod: string; file: string }) => json(map ? `game/launch?mod=${encode(map.mod)}&map=${encode(map.file)}` : 'game/launch', { method: 'POST' }),
+  /** Start the game straight into an installed campaign. */
+  launchCampaign: (mod: string, folder: string) => json(`game/launch?mod=${encode(mod)}&campaign=${encode(folder)}`, { method: 'POST' }),
+  campaigns: () => json<InstalledCampaign[]>('campaigns'),
+  removeCampaign: (mod: string, folder: string) => json(`mods/${encode(mod)}/campaigns/${encode(folder)}`, { method: 'DELETE' }),
+  /** The Windows Open dialog for a video; the picked path, or null. */
+  pickVideo: async () => pickFile('dialog/video'),
+  /** Copy a video picked this session into a mod. */
+  copyVideo: (mod: string, path: string, from: string) => json(`mods/${encode(mod)}/copy?path=${encode(path)}&from=${encode(from)}`, { method: 'POST' }),
 
   /** The Windows Open dialog; the picked path, or null when canceled. */
   pickOpen: async () => pickFile('dialog/open'),

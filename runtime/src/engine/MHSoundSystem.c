@@ -283,6 +283,12 @@ void MH_STDCALL MHSoundPrepareKeyPickups(void)
     if(missing&&ready==5u&&g_host)g_host->log("MH sound: keycard collection voices prepared");
 }
 
+int MH_STDCALL MHSoundEnsureRetail(mh_u32 effect)
+{
+    if(effect>=MH_SOUND_SLOT_COUNT)return 0;
+    return ensure_retail_feedback(effect,*(const char **)(0x004864E8u+effect*4u));
+}
+
 int MH_STDCALL MHSoundDoorFeedback(mh_u32 effect_id,const char *sample_name)
 {
     typedef void (__cdecl *PFN_Feedback)(mh_u32,mh_u32);

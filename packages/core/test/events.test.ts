@@ -1,6 +1,6 @@
-/** Breakables that turn into a broken version of themselves, see-through walls, and triggers. */
+/** Breakables that turn into a broken version of themselves, see-through walls, and events. */
 import { describe, expect, it } from 'vitest';
-import { type MapProject, TEXTURE_INDEX_MASK, TEXTURE_MASKED, buildMhproject, compileProject, createProject, decodeDestructible, deserializeProject, flagsOf, fromUtf8, serializeProject, unzipStored, validateProject, wallKey } from '../src/index.ts';
+import { type MapEvent, type MapProject, TEXTURE_INDEX_MASK, TEXTURE_MASKED, buildMhproject, compileProject, createProject, decodeDestructible, deserializeProject, flagsOf, fromUtf8, serializeProject, unzipStored, validateProject, wallKey } from '../src/index.ts';
 
 function room(): MapProject {
   const tiles = [0, 1, 2, 3].map((i) => new Uint8Array(64 * 64).fill(i + 1));
@@ -47,61 +47,78 @@ describe('breakables', () => {
   });
 });
 
-describe('triggers', () => {
-  function triggered() {
+describe('events', () => {
+  function evented() {
     const p = room();
     const layer = p.groups[0].layers[0];
-    layer.behaviors.set(at(p, 1, 1), { kind: 'switch', channel: 6 });
     layer.behaviors.set(at(p, 5, 5), { kind: 'breakable', toughness: 30, effect: 26, leaves: 0 });
     const hidden = { id: p.nextId++, type: 3, x: 6 * 256 + 128, y: 2 * 256 + 128, behavior: 0, weapon: 0, bit8: 0, pathId: null, disabled: true, flagsRest: 0 };
     layer.entities.push(hidden);
     p.effects.push({ id: 900, name: 'Boom', every: 30, particles: [{ fx: 0x7d, spread: 16 }] });
-    p.triggers.push({
-      channel: 6,
+    const finale: MapEvent = { id: p.nextId++, name: 'Finale', enabled: false, repeat: false, when: [], conditions: [], actions: [{ kind: 'win' }] };
+    const ambush: MapEvent = {
+      id: p.nextId++,
       name: 'Ambush',
-      once: true,
+      enabled: true,
+      repeat: false,
+      when: [{ kind: 'enter', group: 0, layer: 0, cells: [{ x: 1, y: 1 }] }, { kind: 'time', seconds: 30 }],
+      conditions: [{ kind: 'key', key: 2, has: true }],
       actions: [
-        { kind: 'break', group: 0, layer: 0, x: 5, y: 5 },
-        { kind: 'retexture', group: 0, layer: 0, x: 4, y: 4, tile: 2, faces: 'floor' },
+        { kind: 'break', group: 0, layer: 0, cells: [{ x: 5, y: 5 }] },
+        { kind: 'retexture', group: 0, layer: 0, cells: [{ x: 4, y: 4 }], tile: 2, faces: 'floor' },
         { kind: 'effect', group: 0, layer: 0, x: 5 * 256 + 128, y: 5 * 256 + 128, effect: 900 },
-        { kind: 'reveal', group: 0, layer: 0, entity: hidden.id },
+        { kind: 'reveal', group: 0, layer: 0, entities: [hidden.id] },
+        { kind: 'message', text: 'Look out', seconds: 2.5 },
+        { kind: 'wait', seconds: 1 },
+        { kind: 'event', event: finale.id, op: 'run' },
       ],
-    });
+    };
+    p.events.push(finale, ambush);
     return { p, hidden };
   }
 
-  it('go to the runtime with every action resolved', () => {
-    const { p, hidden } = triggered();
+  it('go to the runtime with every place and reference resolved', () => {
+    const { p, hidden } = evented();
     expect(validateProject(p).filter((i) => i.level !== 'info')).toEqual([]);
     const c = compileProject(p);
     const manifest = JSON.parse(fromUtf8(unzipStored(buildMhproject(p).bytes).get('runtime/manifest.json')!));
-    expect(manifest.switches).toEqual([{ group: 0, layer: 0, x: 1, y: 1, channel: 6 }]);
-    const [t] = manifest.triggers;
-    expect(t).toMatchObject({ channel: 6, once: 1 });
-    expect(t.actions[0]).toEqual({ kind: 'break', group: 0, layer: 0, x: 5, y: 5 });
+    const [finale, ambush] = manifest.events;
+    expect(finale).toEqual({ name: 'Finale', enabled: 0, repeat: 0, when: [], if: [], do: [{ kind: 'win' }] });
+    expect(ambush.when).toEqual([{ kind: 'enter', group: 0, layer: 0, cells: [{ x: 1, y: 1 }] }, { kind: 'time', ms: 30000 }]);
+    expect(ambush.if).toEqual([{ kind: 'key', key: 2, has: true }]);
+    const [broken, retiled, effect, reveal, message, wait, run] = ambush.do;
+    expect(broken).toEqual({ kind: 'break', group: 0, layer: 0, cells: [{ x: 5, y: 5 }] });
     // The changed cell is a definition of its own: the same floor with tile 2.
-    expect(t.actions[1]).toMatchObject({ kind: 'cell', group: 0, layer: 0, x: 4, y: 4 });
-    const changed = c.map.definitions[t.actions[1].definition];
-    expect(changed.commands[0].texture! & TEXTURE_INDEX_MASK).toBe(2);
+    expect(retiled).toMatchObject({ kind: 'cells', group: 0, layer: 0, cells: [{ x: 4, y: 4 }] });
+    expect(c.map.definitions[retiled.cells[0].definition].commands[0].texture! & TEXTURE_INDEX_MASK).toBe(2);
     expect(cellDef(c, p, 4, 4).commands[0].texture! & TEXTURE_INDEX_MASK).toBe(0);
-    expect(t.actions[2]).toEqual({ kind: 'effect', group: 0, layer: 0, x: 5 * 256 + 128, y: 5 * 256 + 128, z: 0, particles: [{ fx: 0x7d, spread: 16 }] });
-    expect(t.actions[3]).toEqual({ kind: 'reveal', group: 0, layer: 0, x: hidden.x, y: hidden.y, type: 3 });
+    expect(effect).toEqual({ kind: 'effect', group: 0, x: 5 * 256 + 128, y: 5 * 256 + 128, z: 0, particles: [{ fx: 0x7d, spread: 16 }] });
+    expect(reveal).toEqual({ kind: 'reveal', targets: [{ group: 0, layer: 0, x: hidden.x, y: hidden.y, type: 3 }] });
+    expect(message).toEqual({ kind: 'message', text: 'LOOK OUT', ms: 2500 });
+    expect(wait).toEqual({ kind: 'wait', ms: 1000 });
+    // Events are referred to by their place in the list.
+    expect(run).toEqual({ kind: 'event', event: 0, op: 'run' });
   });
 
   it('are checked', () => {
-    const { p, hidden } = triggered();
+    const { p, hidden } = evented();
     p.groups[0].layers[0].behaviors.delete(at(p, 5, 5));
     hidden.disabled = false;
-    p.triggers[0].actions.push({ kind: 'effect', group: 0, layer: 0, x: 0, y: 0, effect: 12345 });
+    p.events[1].actions.push({ kind: 'effect', group: 0, layer: 0, x: 0, y: 0, effect: 12345 }, { kind: 'event', event: 4242, op: 'run' });
+    p.events.push({ id: p.nextId++, name: 'Idle', enabled: true, repeat: false, when: [], conditions: [], actions: [] });
     const messages = validateProject(p).map((i) => i.message).join(' ');
     expect(messages).toMatch(/breaks a cell that is not breakable/);
     expect(messages).toMatch(/already there: set it to start disabled/);
     expect(messages).toMatch(/plays an effect that is not in the map/);
+    expect(messages).toMatch(/refers to an event that is not in the map/);
+    expect(messages).toMatch(/"Idle" has nothing that makes it run/);
+    // An event another one runs needs no trigger of its own.
+    expect(messages).not.toMatch(/"Finale" has nothing/);
   });
 
   it('survive a save and reload', () => {
-    const { p } = triggered();
+    const { p } = evented();
     const restored = deserializeProject(serializeProject(p));
-    expect(restored.triggers).toEqual(p.triggers);
+    expect(restored.events).toEqual(p.events);
   });
 });

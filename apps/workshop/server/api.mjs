@@ -11,7 +11,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process';
 import { createReadStream, existsSync } from 'node:fs';
-import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createFiles } from './files.mjs';
@@ -94,6 +94,32 @@ async function sendFile(res, path, type = 'application/octet-stream') {
   createReadStream(path).pipe(res);
 }
 
+/** Every installed campaign: mods/<id>/campaigns/<folder>/campaign.json. */
+async function listCampaigns() {
+  if (!existsSync(modsDir)) return [];
+  const out = [];
+  for (const mod of await readdir(modsDir, { withFileTypes: true })) {
+    if (!mod.isDirectory() || !MOD_ID.test(mod.name)) continue;
+    const dir = join(modsDir, mod.name, 'campaigns');
+    let folders = [];
+    try {
+      folders = await readdir(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const f of folders) {
+      if (!f.isDirectory()) continue;
+      try {
+        const campaign = JSON.parse(await readFile(join(dir, f.name, 'campaign.json'), 'utf8'));
+        out.push({ mod: mod.name, folder: f.name, campaign });
+      } catch {
+        /* not a campaign */
+      }
+    }
+  }
+  return out;
+}
+
 async function listMods() {
   if (!existsSync(modsDir)) return [];
   const out = [];
@@ -169,7 +195,7 @@ function gameRunning() {
   }
 }
 
-function launchGame(map) {
+function launchGame(map, campaign) {
   const exe = join(gameDir, 'MACHHUNT.EXE');
   // A second copy cannot take the display and would fight the first over the log and settings.
   if (gameRunning()) throw new HttpError(409, 'The game is already running. Close it first.');
@@ -177,7 +203,12 @@ function launchGame(map) {
   if (!existsSync(join(gameDir, 'MHRuntime.dll'))) throw new HttpError(409, 'game/MHRuntime.dll is missing. Build the runtime first (npm run runtime:build).');
   const env = { ...process.env };
   delete env.MH_AUTOSTART_MAP;
-  if (map) {
+  if (campaign) {
+    if (!MOD_ID.test(campaign.mod)) throw new HttpError(400, 'Invalid mod ID');
+    const folder = safeName(campaign.folder);
+    if (!existsSync(inside(modsDir, campaign.mod, 'campaigns', folder, 'campaign.json'))) throw new HttpError(404, `The campaign ${folder} is not installed in mods/${campaign.mod}`);
+    env.MH_AUTOSTART_MAP = ['mods', campaign.mod, 'campaigns', folder, 'campaign.json'].join('\\');
+  } else if (map) {
     if (!MOD_ID.test(map.mod)) throw new HttpError(400, 'Invalid mod ID');
     const file = safeName(map.file);
     if (!file.toLowerCase().endsWith('.mhproject')) throw new HttpError(400, 'Only .mhproject maps can be started directly');
@@ -233,11 +264,14 @@ export async function handleApi(req, res) {
     if (route[0] === 'game' && route[1] === 'launch' && method === 'POST') {
       const mod = url.searchParams.get('mod');
       const map = url.searchParams.get('map');
-      launchGame(mod && map ? { mod, file: map } : null);
+      const campaign = url.searchParams.get('campaign');
+      launchGame(mod && map ? { mod, file: map } : null, mod && campaign ? { mod, folder: campaign } : null);
       return sendJson(res, { ok: true }), true;
     }
 
     if (await files.handle(route, method, url, req, res, { readBody, sendJson, sendFile })) return true;
+
+    if (route[0] === 'campaigns' && route.length === 1 && method === 'GET') return sendJson(res, await listCampaigns()), true;
 
     if (route[0] === 'mods') {
       if (route.length === 1 && method === 'GET') return sendJson(res, await listMods()), true;
@@ -248,6 +282,20 @@ export async function handleApi(req, res) {
         // Removing a mod deletes its folder: code, assets and any maps installed in it.
         if (modDir === modsDir) throw new HttpError(400, 'Invalid mod id');
         await rm(modDir, { recursive: true, force: true });
+        return sendJson(res, { ok: true }), true;
+      }
+      if (route[2] === 'campaigns' && route.length === 4 && method === 'DELETE') {
+        // A campaign is a folder: its maps, videos and campaign.json go together.
+        await rm(inside(modDir, 'campaigns', safeName(route[3])), { recursive: true, force: true });
+        return sendJson(res, { ok: true }), true;
+      }
+      if (route[2] === 'copy' && method === 'POST') {
+        // A video picked in the video dialog, copied into the mod (campaign cutscenes).
+        const from = files.video(url.searchParams.get('from'));
+        const path = inside(modDir, ...safeRelative(url.searchParams.get('path') ?? ''));
+        if (!path.toLowerCase().endsWith('.mp4')) throw new HttpError(400, 'Only videos are copied');
+        await mkdir(dirname(path), { recursive: true });
+        await copyFile(from, path);
         return sendJson(res, { ok: true }), true;
       }
       if (route[2] === 'file') {

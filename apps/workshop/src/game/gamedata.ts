@@ -186,6 +186,42 @@ export class GameData {
   private scannedAnimations: AnimationSource[] | null = null;
   private habits: Map<number, PathHabits> | null = null;
   private slotContainers: Map<number, Set<string>> | null = null;
+  private override: { level: string; plt: Uint8Array; brt: Uint8Array } | null = null;
+  /** Bumped whenever a level's colors change (a map's own palette), for views that cache pictures. */
+  paletteVersion = 0;
+
+  /**
+   * Show a level in a map's own colors (its .PLT), or its own again with null.
+   * Every view that draws with the level's palette follows.
+   */
+  setPaletteOverride(level: string, colors: { plt: Uint8Array; brt: Uint8Array } | null): void {
+    const current = this.override;
+    if (current?.level === level && current.plt === colors?.plt) return;
+    if (!current && !colors) return;
+    const touched = new Set([current?.level, level].filter((l): l is string => !!l));
+    this.override = colors ? { level, ...colors } : null;
+    for (const l of touched) {
+      const assets = this.levelCache.get(l);
+      if (assets) assets.palette = this.paletteOf(assets.record);
+    }
+    for (const key of [...this.imageCache.keys()]) if ([...touched].some((l) => key.endsWith(`:${l}`))) this.imageCache.delete(key);
+    this.paletteVersion++;
+  }
+
+  private paletteOf(record: LevelRecord): LevelPalette {
+    const r = record.resources;
+    const own = this.override?.level === record.id ? this.override : null;
+    return new LevelPalette(own?.plt ?? this.archive.read(r.plt), own?.brt ?? this.archive.read(r.brt), this.archive.read(r.rmp));
+  }
+
+  /** The game sound effects a level loads besides the base set (its list in 0x00487580: level index + 2). */
+  levelSounds(id: string): number[] {
+    const list = this.levels.findIndex((l) => l.id === id) + 2;
+    const out: number[] = [];
+    let at = this.exe.u32(0x00487580 + list * 4);
+    for (let n = 0; at && n < 400 && this.exe.u16(at) !== 0xffff; n++, at += 4) out.push(this.exe.u16(at));
+    return [...new Set(out)];
+  }
 
   constructor(
     readonly archive: Archive,
@@ -235,7 +271,7 @@ export class GameData {
     if (!assets) {
       const record = this.levelRecord(id);
       const r = record.resources;
-      const palette = new LevelPalette(this.archive.read(r.plt), this.archive.read(r.brt), this.archive.read(r.rmp));
+      const palette = this.paletteOf(record);
       const slots = new Map<number, string>();
       for (const s of record.sprites) slots.set(s.slot, this.archive.entries[s.archiveId].name);
       // Pick the opaque stand-in for index 0: the closest displayed color among indices 1..255.
@@ -291,7 +327,7 @@ export class GameData {
     const level = this.level(levelId);
     const layers: { container: string; source: AnimationSource | null; frame: number }[] = [];
     const add = (source: AnimationSource | null | undefined, slot: number) => {
-      const container = level.slots.has(slot) ? (this.lookContainer(looks, slot) ?? level.slots.get(slot)) : undefined;
+      const container = this.lookContainer(looks, slot) ?? level.slots.get(slot);
       if (source && container) layers.push({ container, source: { ...source, slot }, frame: source.frameBase + Math.max(0, source.startOffset) });
     };
     const d = info.descriptor;
@@ -464,7 +500,8 @@ export class GameData {
     const images: HTMLCanvasElement[] = [];
     for (const layer of this.entityLayers(type, levelId, looks)) {
       // A container that this level does not load is shown with a level that does.
-      const paletteLevel = this.level(levelId).slots.get(layer.source?.slot ?? -1) ? levelId : this.levelUsing(layer.container, levelId);
+      const replaced = layer.container.startsWith(LOOK_PREFIX.toUpperCase());
+      const paletteLevel = replaced || this.level(levelId).slots.get(layer.source?.slot ?? -1) ? levelId : this.levelUsing(layer.container, levelId);
       const image = this.frameImage(layer.container, layer.frame, paletteLevel);
       if (image) images.push(image);
     }

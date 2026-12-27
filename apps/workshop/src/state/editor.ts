@@ -8,13 +8,16 @@ import { create } from 'zustand';
 import { api } from '../game/api.ts';
 import { useApp } from './app.ts';
 
-export type ToolId = 'select' | 'room' | 'floor' | 'wall' | 'block' | 'ramp' | 'paint' | 'erase' | 'entity' | 'path' | 'prop' | 'interactive' | 'light';
+export type ToolId = 'select' | 'room' | 'floor' | 'wall' | 'block' | 'ramp' | 'paint' | 'erase' | 'entity' | 'path' | 'prop' | 'interactive' | 'events' | 'light';
 
 /** The Interactive tool's tabs: everything in a map that reacts to the player. */
-export type InteractiveTab = 'doors' | 'breakables' | 'triggers' | 'teleporter' | 'exit' | 'hazard';
+export type InteractiveTab = 'doors' | 'breakables' | 'teleporter' | 'exit' | 'hazard';
 
-/** What a click on the map does in the Triggers tab: lay pads, or pick the place of a new action. */
-export type TriggerPick = 'pads' | 'break' | 'retexture' | 'effect' | 'reveal';
+/** The row of the open event whose cells or entities a click on the map picks. */
+export interface EventPick {
+  list: 'when' | 'do';
+  index: number;
+}
 
 export type Selection =
   | { kind: 'entity'; group: number; layer: number; id: number }
@@ -59,7 +62,7 @@ export interface Brush {
   breakResult: 'floor' | 'broken';
   /** Walls drawn see-through: color 0 of their tile is transparent (glass, grilles). */
   wallSeeThrough: boolean;
-  /** Lock of the doors it places: 0 touch, 1..5 a key, a trigger channel. */
+  /** Lock of the doors it places: 0 touch, 1..5 a key, LOCK_EVENTS opened only by events. */
   doorLock: number;
   /** Which way you walk through the doors it places. */
   doorFacing: 'ns' | 'ew';
@@ -111,9 +114,9 @@ interface EditorState {
   selectedPath: number | null;
   /** The path whose followers the view shows walking it, or null. */
   walkingPath: number | null;
-  /** The trigger (by channel) open in the Triggers tab, and what clicking the map does for it. */
-  trigger: number | null;
-  triggerPick: TriggerPick;
+  /** The event (by id) open in the Events tool, and the row of it the map picks for. */
+  event: number | null;
+  eventPick: EventPick | null;
   /** The custom prop open in the prop editor (`PropModel.id`), or null. */
   editingModel: number | null;
   /** The mission briefing dialog is open. */
@@ -152,8 +155,8 @@ interface EditorState {
   setPendingTeleporter: (p: EditorState['pendingTeleporter']) => void;
   setSelectedPath: (id: number | null) => void;
   setWalkingPath: (id: number | null) => void;
-  setTrigger: (channel: number | null) => void;
-  setTriggerPick: (pick: TriggerPick) => void;
+  setEvent: (id: number | null) => void;
+  setEventPick: (pick: EventPick | null) => void;
   setEditingModel: (id: number | null) => void;
   setBriefingOpen: (open: boolean) => void;
   setHelpOpen: (open: boolean) => void;
@@ -245,8 +248,8 @@ export const useEditor = create<EditorState>((set, get) => ({
   pendingTeleporter: null,
   selectedPath: null,
   walkingPath: null,
-  trigger: null,
-  triggerPick: 'pads',
+  event: null,
+  eventPick: null,
   editingModel: null,
   briefingOpen: false,
   helpOpen: false,
@@ -272,8 +275,8 @@ export const useEditor = create<EditorState>((set, get) => ({
       pendingTeleporter: null,
       selectedPath: null,
       walkingPath: null,
-      trigger: null,
-      triggerPick: 'pads',
+      event: null,
+      eventPick: null,
       editingModel: null,
       briefingOpen: false,
       undoStack: [],
@@ -347,7 +350,7 @@ export const useEditor = create<EditorState>((set, get) => ({
     }));
   },
 
-  setTool: (tool) => set({ tool, pendingTeleporter: null }),
+  setTool: (tool) => set({ tool, pendingTeleporter: null, eventPick: null }),
   setBrush: (brush) => set((s) => ({ brush: { ...s.brush, ...brush } })),
   setView: (view) => set((s) => ({ view: { ...s.view, ...view } })),
   setActive: (group, layer) => {
@@ -367,8 +370,8 @@ export const useEditor = create<EditorState>((set, get) => ({
   setPendingTeleporter: (pendingTeleporter) => set({ pendingTeleporter }),
   setSelectedPath: (selectedPath) => set({ selectedPath }),
   setWalkingPath: (walkingPath) => set({ walkingPath }),
-  setTrigger: (trigger) => set({ trigger, triggerPick: 'pads' }),
-  setTriggerPick: (triggerPick) => set({ triggerPick }),
+  setEvent: (event) => set({ event, eventPick: null }),
+  setEventPick: (eventPick) => set({ eventPick }),
   setEditingModel: (editingModel) => set({ editingModel }),
   setBriefingOpen: (briefingOpen) => set({ briefingOpen }),
   setHelpOpen: (helpOpen) => set({ helpOpen }),

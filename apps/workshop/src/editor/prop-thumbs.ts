@@ -134,7 +134,7 @@ export class PropThumbs {
   private handle = 0;
 
   constructor(
-    private readonly palette: LevelPalette,
+    readonly palette: LevelPalette,
     private readonly tiles: readonly Uint8Array[],
   ) {}
 
@@ -184,18 +184,21 @@ export class PropThumbs {
   }
 }
 
-let shared: { level: string; tiles: readonly Uint8Array[]; thumbs: PropThumbs } | null = null;
+const shared: { level: string; tiles: readonly Uint8Array[]; thumbs: PropThumbs }[] = [];
 
 /**
  * The thumbnail cache for a tile bank. Tiles are immutable and shared between
  * undo snapshots, so the same pictures serve until a tile is added or removed.
  */
 export function sharedPropThumbs(level: string, palette: LevelPalette, tiles: readonly Uint8Array[]): PropThumbs {
-  if (shared && shared.level === level && shared.tiles.length === tiles.length && shared.tiles.every((t, i) => t === tiles[i])) return shared.thumbs;
-  shared?.thumbs.dispose();
+  const found = shared.find((s) => s.thumbs.palette === palette && s.level === level && s.tiles.length === tiles.length && s.tiles.every((t, i) => t === tiles[i]));
+  if (found) return found.thumbs;
+  // A few banks at once: the map's own and another level's, shown side by side.
+  while (shared.length >= 3) shared.shift()!.thumbs.dispose();
   const copy = tiles.slice();
-  shared = { level, tiles: copy, thumbs: new PropThumbs(palette, copy) };
-  return shared.thumbs;
+  const entry = { level, tiles: copy, thumbs: new PropThumbs(palette, copy) };
+  shared.push(entry);
+  return entry.thumbs;
 }
 
 /** The picture of a definition, once it has been drawn. */

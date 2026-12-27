@@ -50,6 +50,7 @@ const PATHS: Record<string, string> = {
   search: 'M11 4a7 7 0 100 14 7 7 0 000-14zM20 20l-4-4',
   export: 'M12 3v12M7 8l5-5 5 5M5 15v5h14v-5',
   marker: 'M12 21s7-6.5 7-12a7 7 0 10-14 0c0 5.500 7 12 7 12zM12 6.500a2.500 2.500 0 100 5 2.500 2.500 0 000-5z',
+  bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
 };
 
 export type IconName = keyof typeof PATHS;

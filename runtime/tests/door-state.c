@@ -48,7 +48,6 @@ static int MH_STDCALL sound_get(MHU32 effect,MHSoundEffectInfo *info)
     info->effect_id=effect;info->sample_name="ENG_006B.RAW";return 1;
 }
 const MHAPI *MH_STDCALL MHAPIGet(void){return &mh;}
-void MHEffectBurst(const MHEffectEmitter *effect){(void)effect;}
 int MH_STDCALL MHSoundDoorFeedback(mh_u32 effect,const char *sample)
 {
     assert(effect==0x77u);assert(strcmp(sample,"ENG_006B.RAW")==0);if(!feedback_ready)return 0;++feedback_count;return 1;
@@ -60,7 +59,7 @@ int main(void)
     memset(&host,0,sizeof(host));memset(&mh,0,sizeof(mh));
     host.read_memory=read_memory;host.write_memory=write_memory;host.log=log_message;
     mh.map.loaded=loaded;mh.map.entity_cell=cell;mh.entities.player=player;mh.entities.get=entity_get;mh.sound.retail_get=sound_get;
-    MHSwitchesArm(0,0,&door,1,0,0,0,0);
+    MHSwitchesArm(&door,1);
     MHSwitchesFrame(&host);assert(feedback_count==0u);
     feedback_ready=1;MHSwitchesFrame(&host);assert(feedback_count==1u);
     MHSwitchesFrame(&host);assert(feedback_count==1u);
@@ -75,18 +74,18 @@ int main(void)
     access_mask=1u;MHSwitchesFrame(&host);
     MHSwitchesResetKeys();access_mask=0u;MHSwitchesFrame(&host);assert(access_mask==0u);
     panel_mask=0x9FF9u;access_mask=1u;
-    MHSwitchesArm(0,0,&door,1,0,0,0,0);
+    MHSwitchesArm(&door,1);
     { mh_u32 before=open_count;MHSwitchesFrame(&host);assert(open_count==before+1u); }
     door.lock=0;access_mask=0;
-    MHSwitchesArm(0,0,&door,1,0,0,0,0);
+    MHSwitchesArm(&door,1);
     { mh_u32 before=open_count;MHSwitchesFrame(&host);assert(open_count==before+1u); }
     door.axis=2;player_x=358L*65536L;player_y=128L*65536L;panel_mask=0xFFFFu;
-    MHSwitchesArm(0,0,&door,1,0,0,0,0);
+    MHSwitchesArm(&door,1);
     { mh_u32 before=open_count;MHSwitchesFrame(&host);assert(open_count==before+1u); }
     { mh_u32 gate; for(gate=1;gate<=31u;++gate) {
         mh_u32 before=open_count;
         door.lock=gate;access_mask=1u<<(gate-1u);
-        MHSwitchesArm(0,0,&door,1,0,0,0,0);MHSwitchesFrame(&host);
+        MHSwitchesArm(&door,1);MHSwitchesFrame(&host);
         assert(open_count==before+1u);
     } }
     puts("PASS: retained key after unexpected clear; explicit revocation; fresh map reset; feedback once per approach; no warning with key; approach opens authorized door through animation and ignores distant player");

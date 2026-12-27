@@ -1609,27 +1609,60 @@ details.card > summary {
   pointer-events: none;
 }
 
-/* Triggers tab */
-.trigger-summary {
-  display: flex;
-  gap: 8px;
+/* Events tool */
+.event-picker > select:first-child {
+  flex: 1 1 0;
+  min-width: 0;
 }
-.trigger-summary > span {
-  display: inline-flex;
+.event-picker > .new-event {
+  flex: 0 0 82px;
+  width: 82px;
+}
+.event-section {
+  margin-top: 14px;
+}
+.event-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.event-row {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 4px 6px;
+  font-size: 12.5px;
+}
+.event-row-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+}
+.event-row-body {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: 99px;
-  border: 1px solid var(--line-strong);
-  font-size: 12px;
+  margin-top: 4px;
+}
+.event-row-body select {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.event-row-body input:not([type='number']) {
+  min-width: 0;
+}
+.event-row-body .small-tile {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+}
+.event-add {
   color: var(--text-dim);
 }
-.trigger-summary > span[role='button'] {
-  cursor: pointer;
-}
-.trigger-summary > span.active {
-  border-color: var(--accent);
-  color: var(--text);
+.event-issues {
+  margin-top: 10px;
 }
 .action-list {
   display: flex;
@@ -1660,4 +1693,22 @@ details.card > summary {
   flex-wrap: wrap;
   gap: 4px;
   margin-top: 8px;
+}
+
+/* Map colors */
+.color-grid {
+  display: grid;
+  grid-template-columns: repeat(16, 1fr);
+  gap: 3px;
+}
+.color-swatch {
+  aspect-ratio: 1;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 3px;
+}
+.color-swatch.changed {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }

@@ -1074,10 +1074,10 @@ local function hud()
     done()
 end
 
--- A trigger pad and everything it does (see triggersMap in scripts/game-checks.ts).
-local function triggers()
+-- Events (see eventsMap in scripts/game-checks.ts).
+local function events()
     if not start_level() then done(); return end
-    local T = layout.triggers
+    local T = layout.events
     local function def(c) local s = mh.map.cell_get(0, 0, c.x, c.y); return s and s.definition or -1 end
     local function robot()
         for i = 0, mh.map.object_count(0, 0) - 1 do
@@ -1086,24 +1086,92 @@ local function triggers()
         end
         return nil
     end
-    local r0, b0, t0 = def(T.rubble), def(T.broken), def(T.retiled)
+    local r0, b0, t0, d0 = def(T.rubble), def(T.broken), def(T.retiled), def(T.door)
     local hidden = robot()
     check("the robot starts hidden", hidden ~= nil and (hidden.entity or 0) == 0, hidden and ("entity " .. tostring(hidden.entity)) or "no object")
     place({ x = T.pad.x - 2, y = T.pad.y })
-    shot("trigger-before")
+    shot("events-before")
     place(T.pad)
+    wait(0.3)
+    shot("events-message")
     wait(1.5)
-    check("a trigger breaks a block to rubble", def(T.rubble) ~= r0, string.format("cell %d -> %d", r0, def(T.rubble)))
-    check("a trigger breaks a block into its broken version", def(T.broken) ~= b0, string.format("cell %d -> %d", b0, def(T.broken)))
-    check("a trigger changes a floor's texture", def(T.retiled) ~= t0, string.format("cell %d -> %d", t0, def(T.retiled)))
+    check("an event breaks a block to rubble", def(T.rubble) ~= r0, string.format("cell %d -> %d", r0, def(T.rubble)))
+    check("an event breaks a block into its broken version", def(T.broken) ~= b0, string.format("cell %d -> %d", b0, def(T.broken)))
+    check("an event changes a floor's texture", def(T.retiled) ~= t0, string.format("cell %d -> %d", t0, def(T.retiled)))
+    -- A far door is unlocked by the event and opens when the player reaches it.
+    place({ x = T.door.x, y = T.door.y - 1 })
+    mh.entities.set_position(player(), T.door.x + 0.5, T.door.y + 0.12, ground_z)
+    local opened = wait_until(function() return def(T.door) ~= d0 end, 2)
+    place({ x = T.door.x, y = T.door.y - 1 })
+    shot("events-door")
+    check("an event unlocks a locked door", opened, string.format("cell %d -> %d", d0, def(T.door)))
     local shown = robot()
-    check("a trigger reveals a hidden robot", shown ~= nil and (shown.entity or 0) ~= 0, shown and ("entity " .. tostring(shown.entity)) or "no object")
-    shot("trigger-after")
-    -- Once only: stepping on again does nothing more, and nothing goes wrong.
-    place({ x = T.pad.x - 1, y = T.pad.y })
-    place(T.pad)
-    wait(1)
-    check("the game carries on after a second step", state() ~= nil, where())
+    check("an event reveals a hidden robot, after its wait", shown ~= nil and (shown.entity or 0) ~= 0, shown and ("entity " .. tostring(shown.entity)) or "no object")
+    shot("events-after")
+    -- The exit waits for events: closed until the robot dies (its event's counter condition holds).
+    place(T.exit)
+    local early = wait_until(function() return mh.game.flow() ~= 10 end, 1.5)
+    check("the exit stays shut before its event", not early, "flow " .. tostring(mh.game.flow()))
+    place({ x = T.exit.x + 2, y = T.exit.y })
+    if shown and shown.entity ~= 0 then
+        mh.entities.set_health(shown.entity, 0)
+        wait(1)
+        place(T.exit)
+        local left = wait_until(function() return mh.game.flow() ~= 10 end, 4)
+        check("killing the robot opens the exit", left, "flow " .. tostring(mh.game.flow()))
+    end
+    done()
+end
+
+-- Another theme's things (see borrowMap in scripts/game-checks.ts).
+local function borrow()
+    if not start_level() then done(); return end
+    local B = layout.borrow
+    info(string.format("borrowed %d sprite slots; tiles %d (theme %d)", B.borrowed, B.tiles, B.base))
+    local function def(c) local s = mh.map.cell_get(0, 0, c.x, c.y); return s and s.definition or -1 end
+    check("a cell with another theme's floor tile is in the map", def(B.floor) > 0, "cell " .. def(B.floor))
+    check("another theme's prop is in the map", def(B.prop) > 0, "cell " .. def(B.prop))
+    place({ x = B.tank.x - 3, y = B.tank.y })
+    wait(2)
+    local tank
+    for i = 0, mh.map.object_count(0, 0) - 1 do
+        local o = mh.map.object_get(mh.map.object_at(0, 0, i))
+        if o and o.type == B.tank.type then tank = o end
+    end
+    local state = tank and tank.entity ~= 0 and mh.entities.get(tank.entity)
+    check("another theme's tank spawns", state ~= nil and state ~= false and state.health > 0, state and ("health " .. state.health) or "no actor")
+    shot("borrow")
+    done()
+end
+
+-- A campaign (see campaignMap in scripts/game-checks.ts): each map is won by an event.
+local function campaign()
+    local C = layout.campaign
+    local function on(base) return (mh.game.level_name(mh.game.level()) or ""):upper():find(base, 1, true) ~= nil end
+    if not start_level() then done(); return end
+    check("the campaign starts on its first map", on(C.first), mh.game.level_name(mh.game.level()) or "?")
+    -- Its event wins it; the statistics screen follows. Enter moves on from it.
+    local function through_stats(by_exit)
+        if by_exit then wait(8); place(C.exit) end
+        local won = wait_until(function() return mh.game.flow() ~= 10 end, 20)
+        wait(3)
+        local t = 0
+        while mh.game.flow() ~= 10 and mh.game.flow() ~= 1 and t < 30 do tap(13); wait(1.5); t = t + 1 end
+        return won
+    end
+    local won = through_stats(true)
+    shot("campaign-after-first")
+    check("the first map is left by its exit, opened by an event", won, "flow " .. tostring(mh.game.flow()))
+    local second = wait_until(function() return mh.game.flow() == 10 and player() ~= nil and on(C.second) end, 60)
+    check("the second map follows (the video is skipped)", second, (mh.game.level_name(mh.game.level()) or "?") .. ", flow " .. tostring(mh.game.flow()))
+    if second then
+        wait(1)
+        shot("campaign-second")
+        check("the second map is won by an event", through_stats(false), "flow " .. tostring(mh.game.flow()))
+        local menu = wait_until(function() return mh.game.flow() == 1 end, 30)
+        shot("campaign-end")
+        check("after the last map, the main menu", menu, "flow " .. tostring(mh.game.flow()))
+    end
     done()
 end
 
@@ -1259,7 +1327,9 @@ if phase == "usergeometry" then runner = coroutine.create(usergeometry) end
 if phase == "usercorridor" then runner = coroutine.create(usercorridor) end
 if phase == "hud" then runner = coroutine.create(hud) end
 if phase == "props" then runner = coroutine.create(props) end
-if phase == "triggers" then runner = coroutine.create(triggers) end
+if phase == "events" then runner = coroutine.create(events) end
+if phase == "campaign" then runner = coroutine.create(campaign) end
+if phase == "borrow" then runner = coroutine.create(borrow) end
 if phase == "pause" then runner = coroutine.create(pause_quit) end
 if phase == "controls" then runner = coroutine.create(controls) end
 

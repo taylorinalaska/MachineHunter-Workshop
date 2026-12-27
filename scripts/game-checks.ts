@@ -51,10 +51,19 @@ import {
   parseMap,
   CUSTOM_EFFECT_TYPE,
   KEY_PICKUP_TYPES,
+  LOCK_EVENTS,
   EFFECT_ID_COUNT,
   readBodyFormAnimations,
   readEntityType,
   readLevelTable,
+  LevelPalette,
+  borrowDefinition,
+  borrowTile,
+  paletteRemap,
+  remapPixels,
+  remapSprites,
+  recolorPalette,
+  sourceColor,
 } from '../packages/core/src/index.ts';
 import type { DoorStyle, PropPart, RampDirection } from '../packages/core/src/index.ts';
 import { PROP_PRESETS, presetParts } from '../apps/workshop/src/editor/prop-presets.ts';
@@ -72,7 +81,8 @@ if (!existsSync(archivePath) || !existsSync(exePath)) {
   process.exit(1);
 }
 const archive = new Archive(new Uint8Array(readFileSync(archivePath)));
-const levels = readLevelTable(new PeImage(new Uint8Array(readFileSync(exePath))));
+const pe0 = new PeImage(new Uint8Array(readFileSync(exePath)));
+const levels = readLevelTable(pe0);
 const level = (id: string): LevelRecord => levels.find((l) => l.id === id)!;
 const levelMap = (l: LevelRecord): GameMap => parseMap(archive.read(l.resources.map), { lmp: archive.read(l.resources.lmp) });
 const levelTiles = (l: LevelRecord) => decodeTerrainBank(archive.read(l.resources.terrain));
@@ -514,7 +524,7 @@ function battleMap(): MapProject {
 /**
  * Doors: a row of door cells in a wall across the room, each a full-height
  * block. One opens on touch, a pair opens together, one needs key 1 (the key
- * lies in the room) and one opens only with the switch beside the start. The
+ * lies in the room) and one is locked until an event opens it, stepping on the cell beside the start. The
  * first rises into the ceiling, the pair slides apart and the others sink
  * into the floor.
  */
@@ -536,11 +546,12 @@ function doorsMap(): MapProject {
   door(6, 5, 0, 'slide');
   door(7, 5, 0, 'slide');
   door(10, 5, 1);
-  door(13, 5, 6);
+  door(13, 5, LOCK_EVENTS);
   // A door with no floor of its own: the cell is emptied first.
   layer.surfaces.delete(5 * layer.width + 11);
   door(11, 5, 0, 'rise');
-  layer.behaviors.set(2 * layer.width + 12, { kind: 'switch', channel: 6 });
+  // The locked door opens when the player steps on (12, 2), and on touch from then on.
+  project.events.push({ id: project.nextId++, name: 'Switch', enabled: true, repeat: true, when: [{ kind: 'enter', group: 0, layer: 0, cells: [{ x: 12, y: 2 }] }], conditions: [], actions: [{ kind: 'doors', group: 0, layer: 0, cells: [{ x: 13, y: 5 }] }] });
   addEntity(project, layer, KEY_PICKUP_TYPES[0], cell(9), cell(2));
   layout.doors = {
     walking: { x: 3, y: 3 },
@@ -619,42 +630,59 @@ function propsMap(): MapProject {
 }
 
 /**
- * A trigger pad that does everything a trigger can: breaks a block to rubble
- * and another into its broken version, retiles a floor, plays an effect and
- * reveals a robot that starts disabled.
+ * Events: stepping on a cell breaks a block to rubble and another into its
+ * broken version, retiles a floor, plays an effect, opens a locked door,
+ * shows a message and reveals a robot. The exit waits for events: killing
+ * that robot opens it.
+ * A second event counts time with a counter; a third, run by the first,
+ * starts a countdown.
  */
-function triggersMap(): MapProject {
+function eventsMap(): MapProject {
   const mars = level('MARS');
   const { floor, wall } = commonTiles(levelMap(mars));
-  const project = createProject({ name: 'Triggers', baseLevel: 'MARS', width: 16, height: 10, tiles: levelTiles(mars) });
-  project.exitRule = 'unconditional';
+  const project = createProject({ name: 'Events', baseLevel: 'MARS', width: 16, height: 10, tiles: levelTiles(mars) });
+  project.exitRule = 'events';
   const layer = project.groups[0].layers[0];
   layer.lighting.fill(16);
   buildRoom(layer, { x0: 1, y0: 1, x1: 14, y1: 8 }, floor, 0, wall, 1);
   addEntity(project, layer, 1, cell(3), cell(5));
   const index = (x: number, y: number) => y * layer.width + x;
   const block = (x: number, y: number) => layer.surfaces.set(index(x, y), { kind: 'block', height: 1, topTile: wall, sides: { north: wall, east: wall, south: wall, west: wall }, pillar: false, floorTile: null });
-  layer.behaviors.set(index(5, 5), { kind: 'switch', channel: 6 });
+  layer.behaviors.set(index(2, 7), { kind: 'exit' });
   block(8, 3);
   layer.behaviors.set(index(8, 3), { kind: 'breakable', toughness: 30, effect: 26, leaves: floor });
   block(10, 3);
   layer.behaviors.set(index(10, 3), { kind: 'breakable', toughness: 30, effect: 8, leaves: floor, result: 'broken', broken: 21 });
+  layer.behaviors.set(index(12, 6), { kind: 'door', lock: LOCK_EVENTS, tile: wall, facing: 'ns', style: 'rise' });
   const robot = addEntity(project, layer, ROBOT, cell(7), cell(7), retailBehavior(ROBOT, 'none', 7));
   robot.disabled = true;
   project.effects.push({ id: 900, name: 'Boom', every: 30, particles: [{ fx: 0x7d, spread: 32 }] });
-  project.triggers.push({
-    channel: 6,
-    name: 'Everything',
-    once: true,
-    actions: [
-      { kind: 'break', group: 0, layer: 0, x: 8, y: 3 },
-      { kind: 'break', group: 0, layer: 0, x: 10, y: 3 },
-      { kind: 'retexture', group: 0, layer: 0, x: 8, y: 6, tile: 21, faces: 'floor' },
-      { kind: 'effect', group: 0, layer: 0, x: cell(12), y: cell(5), effect: 900 },
-      { kind: 'reveal', group: 0, layer: 0, entity: robot.id },
-    ],
-  });
-  layout.triggers = { pad: { x: 5, y: 5 }, rubble: { x: 8, y: 3 }, broken: { x: 10, y: 3 }, retiled: { x: 8, y: 6 }, robot: { x: 7, y: 7, type: ROBOT } };
+  const countdown = { id: project.nextId++, name: 'Countdown', enabled: true, repeat: false, when: [], conditions: [], actions: [{ kind: 'countdown' as const, seconds: 90, label: 'Escape', event: null }] };
+  project.events.push(
+    {
+      id: project.nextId++,
+      name: 'Ambush',
+      enabled: true,
+      repeat: false,
+      when: [{ kind: 'enter', group: 0, layer: 0, cells: [{ x: 5, y: 5 }] }],
+      conditions: [],
+      actions: [
+        { kind: 'doors', group: 0, layer: 0, cells: [{ x: 12, y: 6 }] },
+        { kind: 'break', group: 0, layer: 0, cells: [{ x: 8, y: 3 }, { x: 10, y: 3 }] },
+        { kind: 'retexture', group: 0, layer: 0, cells: [{ x: 8, y: 6 }], tile: 21, faces: 'floor' },
+        { kind: 'effect', group: 0, layer: 0, x: cell(12), y: cell(5), effect: 900 },
+        { kind: 'message', text: 'Ambush', seconds: 3 },
+        { kind: 'wait', seconds: 0.5 },
+        { kind: 'reveal', group: 0, layer: 0, entities: [robot.id] },
+        { kind: 'counter', counter: 1, add: 5 },
+        { kind: 'event', event: countdown.id, op: 'run' },
+      ],
+    },
+    countdown,
+    { id: project.nextId++, name: 'Ticks', enabled: true, repeat: false, when: [{ kind: 'time', seconds: 1 }], conditions: [], actions: [{ kind: 'counter', counter: 0, add: 1 }] },
+    { id: project.nextId++, name: 'Victory', enabled: true, repeat: false, when: [{ kind: 'killed', group: 0, layer: 0, entities: [robot.id], all: true }], conditions: [{ kind: 'counter', counter: 1, op: 'atLeast', value: 5 }], actions: [{ kind: 'message', text: 'Exit open', seconds: 2 }, { kind: 'exit' }] },
+  );
+  layout.events = { pad: { x: 5, y: 5 }, rubble: { x: 8, y: 3 }, broken: { x: 10, y: 3 }, retiled: { x: 8, y: 6 }, door: { x: 12, y: 6 }, robot: { x: 7, y: 7, type: ROBOT }, exit: { x: 2, y: 7 } };
   return project;
 }
 
@@ -692,7 +720,103 @@ if (doorProjectAt > 0) {
 }
 
 write('props', propsMap());
-write('triggers', triggersMap());
+write('events', eventsMap());
+
+/*
+ * Things of another theme in a MARS map: a MILIT3 floor tile, a MILIT3 wall
+ * prop, and a MILIT3 tank, whose sprites MARS does not load (borrowed into
+ * their slots, in MARS colors).
+ */
+function borrowMap(): MapProject {
+  const mars = level('MARS');
+  const milit3 = level('MILIT3');
+  const palette = (l: LevelRecord) => new LevelPalette(archive.read(l.resources.plt), archive.read(l.resources.brt), archive.read(l.resources.rmp));
+  const remap = paletteRemap(palette(milit3), palette(mars));
+  const spriteRemap = paletteRemap(palette(milit3), palette(mars), true);
+  const { floor, wall } = commonTiles(levelMap(mars));
+  const project = createProject({ name: 'Borrowed', baseLevel: 'MARS', width: 16, height: 10, tiles: levelTiles(mars) });
+  project.exitRule = 'unconditional';
+  const layer = project.groups[0].layers[0];
+  layer.lighting.fill(16);
+  buildRoom(layer, { x0: 1, y0: 1, x1: 14, y1: 8 }, floor, 0, wall, 1);
+  addEntity(project, layer, 1, cell(3), cell(5));
+  // A MILIT3 floor tile under the tank.
+  const milMap = levelMap(milit3);
+  const milTiles = levelTiles(milit3);
+  const milFloor = borrowTile(project, remapPixels(milTiles[commonTiles(milMap).floor], remap));
+  for (let x = 8; x <= 12; x++) for (let y = 4; y <= 6; y++) setFloor(layer, x, y, milFloor, 0);
+  // MILIT3's most used tall cell.
+  const uses = new Uint32Array(milMap.definitions.length);
+  for (const g of milMap.groups) for (const l of g.layers) for (const w of l.cells) uses[w & 0x7ff]++;
+  let propId = 0;
+  milMap.definitions.forEach((d, id) => {
+    let top = 0;
+    for (let i = 2; i < d.vertices.length; i += 3) top = Math.min(top, d.vertices[i]);
+    if (id && d.commands.length && top <= -200 && uses[id] > uses[propId]) propId = id;
+  });
+  const prop = importProp(project, 'MILIT3', propId, borrowDefinition(project, milMap.definitions[propId], milTiles, remap));
+  setProp(layer, 6, 2, prop);
+  // The tank's sprites: its descriptor's slots, from the containers MILIT3 loads there.
+  const pe = new PeImage(new Uint8Array(readFileSync(exePath)));
+  const d = readEntityType(pe, TANK).descriptor!;
+  for (const a of [d.primaryAnimation, d.secondaryAnimation]) {
+    if (!a || project.borrowedSprites.some((b) => b.slot === a.slot)) continue;
+    const mine = mars.sprites.find((s) => s.slot === a.slot);
+    const theirs = milit3.sprites.find((s) => s.slot === a.slot)!;
+    const name = archive.entries[theirs.archiveId].name;
+    if (mine && archive.entries[mine.archiveId].name === name) continue;
+    project.borrowedSprites.push({ slot: a.slot, source: `MILIT3:${name}`.toUpperCase(), data: remapSprites(archive.read(name), spriteRemap) });
+  }
+  addEntity(project, layer, TANK, cell(10), cell(5), retailBehavior(TANK, 'none', 0));
+  // Every level color turned green; the HUD, objects and sprites keep theirs.
+  const marsPlt = archive.read(mars.resources.plt);
+  const marsBrt = archive.read(mars.resources.brt);
+  const colors = Array.from({ length: 112 }, (_, i): [number, number, number, number] => {
+    const [r, g, b] = sourceColor(marsPlt, marsBrt, 48 + i);
+    return [48 + i, Math.round(r * 0.3), Math.max(r, g, b), Math.round(b * 0.3)];
+  });
+  project.palette = { colors, ...recolorPalette(marsPlt, marsBrt, colors) };
+  // MILIT3 sounds MARS does not load, for the tank.
+  const soundList = (l: LevelRecord) => {
+    const ids: number[] = [];
+    for (let at = pe0.u32(0x00487580 + (levels.indexOf(l) + 2) * 4); at && pe0.u16(at) !== 0xffff; at += 4) ids.push(pe0.u16(at));
+    return ids;
+  };
+  const marsSounds = new Set(soundList(mars));
+  project.soundSet = [...new Set(soundList(milit3).filter((id) => !marsSounds.has(id)))];
+  layout.borrow = { tank: { x: 10, y: 5, type: TANK }, floor: { x: 9, y: 5 }, prop: { x: 6, y: 2 }, borrowed: project.borrowedSprites.length, sounds: project.soundSet.length, tiles: project.tiles.length, base: project.baseTileCount };
+  return project;
+}
+write('borrow', borrowMap());
+
+/*
+ * A campaign of two maps on different themes, with a video between them
+ * (skipped for now). The first map's exit opens by an event, the second is
+ * won by one; after the first map's
+ * statistics the second starts, and after the second's the main menu.
+ */
+function campaignMap(name: string, base: string, win: number, ending: 'exit' | 'win'): MapProject {
+  const l = level(base);
+  const { floor, wall } = commonTiles(levelMap(l));
+  const project = createProject({ name, baseLevel: base, width: 10, height: 10, tiles: levelTiles(l) });
+  project.exitRule = 'events';
+  const layer = project.groups[0].layers[0];
+  layer.lighting.fill(16);
+  buildRoom(layer, { x0: 1, y0: 1, x1: 8, y1: 8 }, floor, 0, wall, 1);
+  addEntity(project, layer, 1, cell(4), cell(4));
+  layer.behaviors.set(4 * layer.width + 6, { kind: 'exit' });
+  project.events.push({ id: project.nextId++, name: 'End', enabled: true, repeat: false, when: [{ kind: 'time', seconds: win }], conditions: [], actions: [{ kind: ending }] });
+  return project;
+}
+{
+  const dir = join(out, 'campaigns', 'checks');
+  mkdirSync(dir, { recursive: true });
+  for (const [file, project] of [['one.mhproject', campaignMap('Campaign one', 'MARS', 4, 'exit')], ['two.mhproject', campaignMap('Campaign two', 'MILIT3', 6, 'win')]] as const) {
+    writeFileSync(join(dir, file), buildMhproject(project, { requirePlayable: true }).bytes);
+  }
+  writeFileSync(join(dir, 'campaign.json'), JSON.stringify({ format: 1, name: 'Checks', steps: [{ map: 'one.mhproject' }, { video: 'between.mp4' }, { map: 'two.mhproject' }] }, null, 2));
+  layout.campaign = { first: 'MARS', second: 'MILIT3', exit: { x: 6, y: 4 } };
+}
 if (process.argv.includes('--effects')) effectMaps(96).forEach((p, i) => write(`effects-${i + 1}`, p));
 for (let i = 1; i <= copies; i++) writeFileSync(join(out, 'maps', `page-test-${i}.mhproject`), main);
 

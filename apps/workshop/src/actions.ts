@@ -83,7 +83,7 @@ export async function openAutosave(autosave: Autosave): Promise<void> {
 /** The name part of a path. */
 export const fileName = (path: string): string => path.split(/[\\/]/).pop() ?? path;
 
-function compileOptions(project: MapProject) {
+export function compileOptions(project: MapProject) {
   const game = useApp.getState().game;
   return game ? { opaqueZeroIndex: game.level(project.baseLevel).opaqueZeroIndex, knownTypes: game.knownTypes } : {};
 }

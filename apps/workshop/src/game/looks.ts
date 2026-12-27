@@ -216,16 +216,17 @@ const looksByKey = new Map<string, SlotLooks>();
 export function projectLooks(project: MapProject): SlotLooks | undefined {
   const parts: string[] = [];
   const slots = new Map<number, SpriteFrame[]>();
-  for (const t of project.customTypes) {
-    if (!t.sprite) continue;
-    let entry = decoded.get(t.sprite.data);
+  const add = (slot: number, data: Uint8Array) => {
+    let entry = decoded.get(data);
     if (!entry) {
-      entry = { id: nextDecodedId++, frames: decodeSprites(t.sprite.data) };
-      decoded.set(t.sprite.data, entry);
+      entry = { id: nextDecodedId++, frames: decodeSprites(data) };
+      decoded.set(data, entry);
     }
-    slots.set(t.sprite.slot, entry.frames);
-    parts.push(`${t.sprite.slot}=${entry.id}`);
-  }
+    slots.set(slot, entry.frames);
+    parts.push(`${slot}=${entry.id}`);
+  };
+  for (const b of project.borrowedSprites) add(b.slot, b.data);
+  for (const t of project.customTypes) if (t.sprite) add(t.sprite.slot, t.sprite.data);
   if (!slots.size) return undefined;
   const key = parts.sort().join(',');
   let looks = looksByKey.get(key);

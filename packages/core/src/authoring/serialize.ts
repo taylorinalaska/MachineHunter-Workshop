@@ -7,6 +7,7 @@ import { lightingSize } from '../map/model.ts';
 import { check } from '../util/binary.ts';
 import { rampFaceEdges } from './compose.ts';
 import { type CellBehaviorSpec, type CellOverlay, type CustomType, type Entity, type MapProject, PROJECT_FORMAT, PROJECT_VERSION, type ProjectGroup, type RampSurface, type Surface, type Wall, wallKey } from './project.ts';
+import type { MapEvent } from './events.ts';
 import { type PropModel, partsFromBlocks } from './prop-model.ts';
 
 export function toBase64(bytes: Uint8Array): string {
@@ -69,11 +70,12 @@ interface StoredModel extends Omit<PropModel, 'parts'> {
   paint?: [number, number][];
 }
 
-interface StoredProject extends Omit<MapProject, 'groups' | 'definitions' | 'tiles' | 'briefing' | 'models' | 'sounds' | 'customTypes' | 'effects' | 'triggers'> {
+interface StoredProject extends Omit<MapProject, 'groups' | 'definitions' | 'tiles' | 'briefing' | 'models' | 'sounds' | 'customTypes' | 'borrowedSprites' | 'palette' | 'effects' | 'events'> {
   /** Absent before version 4. */
   effects?: MapProject['effects'];
   /** Absent before version 6. */
-  triggers?: MapProject['triggers'];
+  /** Absent before version 7. */
+  events?: MapEvent[];
   briefing: Omit<MapProject['briefing'], 'image'> & { image: string | null };
   groups: { name: string; layers: StoredLayer[] }[];
   definitions: StoredDefinition[];
@@ -83,6 +85,8 @@ interface StoredProject extends Omit<MapProject, 'groups' | 'definitions' | 'til
   sounds?: { id: number; name: string; wav: string }[];
   /** Absent before version 4. */
   customTypes?: (Omit<CustomType, 'sprite'> & { sprite: { slot: number; data: string } | null })[];
+  borrowedSprites?: { slot: number; source: string; data: string }[];
+  palette?: { colors: [number, number, number, number][]; plt: string; brt: string } | null;
 }
 
 export function serializeProject(project: MapProject): string {
@@ -111,6 +115,8 @@ export function serializeProject(project: MapProject): string {
     models: project.models.map((m) => ({ ...m, parts: m.parts.map((p) => ({ ...p })) })),
     sounds: project.sounds.map((s) => ({ id: s.id, name: s.name, wav: toBase64(s.wav) })),
     customTypes: project.customTypes.map((t) => ({ ...t, sprite: t.sprite ? { slot: t.sprite.slot, data: toBase64(t.sprite.data) } : null })),
+    borrowedSprites: project.borrowedSprites.map((b) => ({ ...b, data: toBase64(b.data) })),
+    palette: project.palette ? { colors: project.palette.colors, plt: toBase64(project.palette.plt), brt: toBase64(project.palette.brt) } : null,
     definitions: project.definitions.map((d) => ({
       v: toBase64(u16ToBytes(d.vertices)),
       c: d.commands.map((c) => [c.op, c.texture, ...c.indices]),
@@ -176,9 +182,9 @@ export function deserializeProject(text: string): MapProject {
   const models: PropModel[] = (s.models ?? []).map(({ voxels, paint, parts, ...m }) => ({ ...m, parts: parts ?? (voxels ? partsFromBlocks(fromBase64(voxels), m.tile, new Map(paint ?? [])) : []) }));
   const sounds = (s.sounds ?? []).map((sound) => ({ id: sound.id, name: sound.name, wav: fromBase64(sound.wav) }));
   const effects = s.effects ?? [];
-  const triggers = s.triggers ?? [];
   const customTypes: CustomType[] = (s.customTypes ?? []).map((t) => ({ ...t, sprite: t.sprite ? { slot: t.sprite.slot, data: fromBase64(t.sprite.data) } : null }));
-  return { ...s, version: PROJECT_VERSION, briefing: { ...s.briefing, image }, groups, definitions, tiles, models, sounds, customTypes, effects, triggers };
+  const borrowedSprites = (s.borrowedSprites ?? []).map((b) => ({ ...b, data: fromBase64(b.data) }));
+  return { ...s, version: PROJECT_VERSION, briefing: { ...s.briefing, image }, groups, definitions, tiles, models, sounds, customTypes, borrowedSprites, palette: s.palette?.brt ? { colors: s.palette.colors, plt: fromBase64(s.palette.plt), brt: fromBase64(s.palette.brt) } : null, soundSet: s.soundSet ?? [], effects, events: s.events ?? [] };
 }
 
 /** Deep copy; used for undo snapshots. */
@@ -208,9 +214,12 @@ export function cloneProject(project: MapProject): MapProject {
     // Sounds are immutable once added and are shared.
     sounds: project.sounds.slice(),
     effects: project.effects.map((e) => ({ ...e, particles: e.particles.map((p) => ({ ...p })) })),
-    triggers: project.triggers.map((t) => ({ ...t, actions: t.actions.map((a) => ({ ...a })) })),
+    events: structuredClone(project.events),
     // Sprite data is replaced, never edited in place, so it is shared.
     customTypes: project.customTypes.map((t) => ({ ...t, look: t.look ? { ...t.look } : null, animations: t.animations?.map((a) => ({ ...a })) })),
+    borrowedSprites: project.borrowedSprites.map((b) => ({ ...b })),
+    palette: project.palette ? { colors: project.palette.colors.map((c) => [...c] as [number, number, number, number]), plt: project.palette.plt, brt: project.palette.brt } : null,
+    soundSet: [...project.soundSet],
     textureScrolls: project.textureScrolls.map((t) => ({ ...t })),
     textureCycles: project.textureCycles.map((t) => ({ ...t, frames: t.frames.slice() })),
   };

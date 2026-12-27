@@ -1,6 +1,6 @@
 /** Turns pointer input on the map view into edits, with a live preview ("ghost") of what a tool will do. */
-import { type CellDefinition, type Edge, PATH_ZONE, type ProjectLayer, type Surface, TEXTURE_MASKED, type TriggerAction, cellIndex, composeDefinition, doorPanelDefinition, inLayer, wallCells, CUSTOM_EFFECT_TYPE } from '@mh/core';
-import { actionCell, ensureTrigger } from './triggers.ts';
+import { type CellDefinition, type Edge, PATH_ZONE, type ProjectLayer, type Surface, LOCK_EVENTS, TEXTURE_MASKED, cellIndex, composeDefinition, doorPanelDefinition, inLayer, wallCells, CUSTOM_EFFECT_TYPE } from '@mh/core';
+import { DO_COLOR, WHEN_COLOR, eventMarks, eventsAt, pickKind, toggleCell } from './events.ts';
 
 /** The geometry a surface would have, for a placement ghost (textures do not matter there). */
 const surfaceShape = (surface: Surface): CellDefinition => composeDefinition({ surface, walls: {}, diagonals: [] }, (tile) => tile);
@@ -145,6 +145,7 @@ export class ToolController {
       path: this.path,
       prop: this.prop,
       interactive: this.interactive,
+      events: this.events,
       light: this.light,
     };
     try {
@@ -663,7 +664,7 @@ export class ToolController {
 
   /** The Interactive tool: the open tab decides what a click does. */
   private interactive = (phase: PointerPhase, info: PointerInfo, layer: ProjectLayer): void => {
-    const handlers = { doors: this.door, breakables: this.breakable, triggers: this.trigger, teleporter: this.teleporter, exit: this.exit, hazard: this.hazard };
+    const handlers = { doors: this.door, breakables: this.breakable, teleporter: this.teleporter, exit: this.exit, hazard: this.hazard };
     handlers[useEditor.getState().brush.interactive](phase, info, layer);
   };
 
@@ -724,96 +725,100 @@ export class ToolController {
     this.view.setGhost(info.inside ? { cells: [cell], cellColor: info.ctrl ? REMOVE_COLOR : 0xff5c5c } : null);
   };
 
+  /* --------------------------------------------------------------- events */
+
   /**
-   * Triggers: lay or lift the open trigger's pads, or place a new action
-   * (the tab's "Add" buttons choose which), then go back to pads.
+   * Events: while a row of the open event picks, clicks (and drags, for
+   * cells) add or take out its cells or entities, or set its point. Otherwise
+   * a click opens an event that uses the cell.
    */
-  private trigger = (phase: PointerPhase, info: PointerInfo, layer: ProjectLayer): void => {
+  private events = (phase: PointerPhase, info: PointerInfo, layer: ProjectLayer): void => {
     const editor = useEditor.getState();
     const project = editor.project!;
-    const channel = editor.trigger;
-    const cell = cellOf(info);
-    const pick = editor.triggerPick;
-    if (channel === null) {
-      if (phase === 'down') useApp.getState().toast('Make a trigger first.', 'info');
-      this.view.setGhost(info.inside ? { cells: [cell], cellColor: 0xffd166 } : null);
-      return;
-    }
+    const event = project.events.find((e) => e.id === editor.event);
+    const pick = editor.eventPick;
+    const row = event && pick ? (pick.list === 'when' ? event.when[pick.index] : event.actions[pick.index]) : undefined;
+    const kind = pickKind(row);
     const here = { group: editor.group, layer: editor.layer };
-    if (pick === 'pads') {
-      if (phase === 'down' && info.inside) {
-        this.dragging = true;
-        this.last = null;
-        const b = layer.behaviors.get(cellIndex(layer, cell.x, cell.y));
-        this.removing = info.ctrl || (b?.kind === 'switch' && b.channel === channel);
-        editor.beginStroke();
-      }
-      if (this.dragging && (phase === 'down' || phase === 'move') && info.inside) {
-        if (this.last && this.last.x === cell.x && this.last.y === cell.y) return;
-        this.last = cell;
-        const index = cellIndex(layer, cell.x, cell.y);
-        const b = layer.behaviors.get(index);
-        if (this.removing) {
-          if (b?.kind === 'switch' && b.channel === channel) layer.behaviors.delete(index);
-        } else {
-          // A pad is stepped on, so it needs a floor.
-          if (!layer.surfaces.has(index)) setFloor(layer, cell.x, cell.y, editor.brush.floorTile, editor.brush.floorTurn);
-          layer.behaviors.set(index, { kind: 'switch', channel });
-          ensureTrigger(project, channel);
+    const cell = cellOf(info);
+    const acted = row && (row.kind === 'break' || row.kind === 'retexture' || row.kind === 'destroyed') ? this.actedCell(info, layer) : null;
+    const target = acted ?? (info.inside ? { x: cell.x, y: cell.y } : null);
+    const toast = useApp.getState().toast;
+
+    if (row && kind && 'group' in row) {
+      // A row picked on another layer moves there, leaving what it had behind.
+      const moveHere = () => {
+        if (row.group === here.group && row.layer === here.layer) return;
+        if ('cells' in row) row.cells = [];
+        if ('entities' in row) row.entities = [];
+        row.group = here.group;
+        row.layer = here.layer;
+      };
+      if (kind === 'cells' && 'cells' in row) {
+        if (phase === 'down' && target) {
+          if (row.kind === 'doors' && layer.behaviors.get(cellIndex(layer, target.x, target.y))?.kind !== 'door') return void toast('Click a door.', 'info');
+          editor.beginStroke();
+          moveHere();
+          this.dragging = true;
+          this.last = target;
+          this.removing = !toggleCell(row.cells, target.x, target.y);
+          if (row.kind === 'doors') this.lockDoor(layer, target.x, target.y);
+          editor.touch();
+          return;
         }
-        editor.touch();
-        return;
-      }
-    } else if (phase === 'down') {
-      let action: TriggerAction | null = null;
-      if (pick === 'break' || pick === 'retexture') {
-        const target = this.actedCell(info, layer);
-        if (target) {
-          const surface = this.view.pickSurface(info.clientX, info.clientY);
-          action =
-            pick === 'break'
-              ? { kind: 'break', ...here, x: target.x, y: target.y }
-              : { kind: 'retexture', ...here, x: target.x, y: target.y, tile: editor.brush.wallTile, faces: !target.wall && surface?.face === 'top' ? 'floor' : 'walls' };
+        if (this.dragging && phase === 'move' && target) {
+          if (this.last && this.last.x === target.x && this.last.y === target.y) return;
+          this.last = target;
+          if (row.kind === 'doors' && layer.behaviors.get(cellIndex(layer, target.x, target.y))?.kind !== 'door') return;
+          toggleCell(row.cells, target.x, target.y, !this.removing);
+          if (row.kind === 'doors' && !this.removing) this.lockDoor(layer, target.x, target.y);
+          editor.touch();
+          return;
         }
-      } else if (pick === 'effect' && info.inside) {
-        const effect = project.effects[0];
-        if (!effect) useApp.getState().toast('Make an effect first: Entities tool, Custom tab.', 'info');
-        else {
-          const p = snapPlacement(info.x * 256, info.y * 256, info.alt);
-          action = { kind: 'effect', ...here, x: Math.round(p.x), y: Math.round(p.y), effect: effect.id };
-        }
-      } else if (pick === 'reveal') {
+      } else if (kind === 'entities' && 'entities' in row && phase === 'down') {
         const hit = this.view.pickEntity(info.clientX, info.clientY);
-        if (hit && hit.layer === editor.layer) action = { kind: 'reveal', ...here, entity: hit.id };
-        else useApp.getState().toast('Click an entity.', 'info');
-      }
-      if (action) {
-        const chosen = action;
-        editor.edit((p) => {
-          ensureTrigger(p, channel).actions.push(chosen);
-          // An entity to reveal has to start hidden.
-          if (chosen.kind === 'reveal') {
-            const e = p.groups[chosen.group].layers[chosen.layer].entities.find((x) => x.id === chosen.entity);
-            if (e) e.disabled = true;
+        if (!hit || hit.layer !== editor.layer) return void toast('Click an entity.', 'info');
+        editor.edit(() => {
+          moveHere();
+          const i = row.entities.indexOf(hit.id);
+          if (i >= 0) row.entities.splice(i, 1);
+          else {
+            row.entities.push(hit.id);
+            // An entity to reveal has to start hidden.
+            const e = layer.entities.find((x) => x.id === hit.id);
+            if (row.kind === 'reveal' && e) e.disabled = true;
           }
         });
-        editor.setTriggerPick('pads');
+        return;
+      } else if (kind === 'point' && row.kind === 'effect' && phase === 'down' && info.inside) {
+        const p = snapPlacement(info.x * 256, info.y * 256, info.alt);
+        editor.edit(() => {
+          row.group = here.group;
+          row.layer = here.layer;
+          row.x = Math.round(p.x);
+          row.y = Math.round(p.y);
+        });
+        editor.setEventPick(null);
+        return;
       }
+    } else if (phase === 'down' && info.inside) {
+      // Open the next event using this cell.
+      const using = eventsAt(project, here.group, here.layer, cell.x, cell.y);
+      if (using.length) editor.setEvent(using[(using.findIndex((e) => e.id === editor.event) + 1) % using.length].id);
       return;
     }
-    // Show the trigger: its pads, what it acts on, and the cell under the pointer.
-    const marks: { x: number; y: number; color: number }[] = [];
-    layer.behaviors.forEach((b, index) => {
-      if (b.kind === 'switch' && b.channel === channel) marks.push({ x: index % layer.width, y: Math.floor(index / layer.width), color: 0xffd166 });
-    });
-    for (const a of project.triggers.find((t) => t.channel === channel)?.actions ?? []) {
-      const c = a.group === editor.group && a.layer === editor.layer ? actionCell(a, project) : null;
-      if (c) marks.push({ ...c, color: 0xff8a5c });
-    }
-    const acted = pick === 'break' || pick === 'retexture' ? this.actedCell(info, layer) : null;
-    const target = acted ?? (info.inside ? cell : null);
-    this.view.setGhost({ marks, cells: target ? [target] : undefined, cellColor: pick === 'pads' ? (info.ctrl ? REMOVE_COLOR : 0xffd166) : 0xff8a5c, walls: acted?.wall ? [acted.wall] : undefined, wallColor: 0xff8a5c });
+
+    const marks = event ? eventMarks(project, event, here.group, here.layer) : [];
+    const color = pick?.list === 'when' ? WHEN_COLOR : DO_COLOR;
+    this.view.setGhost({ marks, cells: kind === 'cells' && target ? [target] : undefined, cellColor: color, walls: acted?.wall ? [acted.wall] : undefined, wallColor: color });
   };
+
+  /** A door an event opens is locked, so only events open it. */
+  private lockDoor(layer: ProjectLayer, x: number, y: number): void {
+    const index = cellIndex(layer, x, y);
+    const b = layer.behaviors.get(index);
+    if (b?.kind === 'door' && b.lock === 0) layer.behaviors.set(index, { ...b, lock: LOCK_EVENTS });
+  }
 
   /* ---------------------------------------------------------------- light */
 

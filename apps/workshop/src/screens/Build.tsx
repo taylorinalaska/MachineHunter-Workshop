@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { downloadProject, fileName, openMapFile, playInGame } from '../actions.ts';
 import { MapView } from '../editor/mapview.ts';
 import { removeEntity, removeTopOverlay } from '../editor/ops.ts';
+import { eventMarks } from '../editor/events.ts';
 import { ToolController } from '../editor/tools.ts';
 import { Catalog } from '../panels/Catalog.tsx';
 import { ChecksRunner, Inspector } from '../panels/Inspector.tsx';
@@ -28,14 +29,14 @@ export const TOOLS: { id: ToolId; label: string; icon: string; key: string; help
   { id: 'light', section: 'Look', label: 'Light', icon: 'light', key: 'L', help: 'Brush light onto the floor.', mods: [['Shift', 'darken']] },
   { id: 'entity', section: 'Things', label: 'Entities', icon: 'entity', key: 'E', help: 'Click to place enemies, pickups, effects and more. Make your own in the Custom tab.', mods: [['Alt', 'free placement']] },
   { id: 'path', section: 'Things', label: 'Paths', icon: 'path', key: 'H', help: 'Click an entity, then click the points it walks to.', mods: [['Shift+click', 'add follower'], ['Ctrl+click', 'remove point']] },
-  { id: 'interactive', section: 'Interactive', label: 'Interactive', icon: 'door', key: 'I', help: 'Everything that reacts to the player: doors, breakables, triggers, teleporters, exits and damage floors.' },
+  { id: 'interactive', section: 'Interactive', label: 'Interactive', icon: 'door', key: 'I', help: 'Doors, breakables, teleporters, exits and damage floors.' },
+  { id: 'events', section: 'Interactive', label: 'Events', icon: 'bolt', key: 'U', help: 'The map’s logic in one list. An event runs when any of its triggers happens and its conditions hold, then does its actions in order. Pick cells and entities on the map; click a marked cell to open its event.', mods: [['Esc', 'stop picking']] },
 ];
 
 /** The Interactive tool's tabs, with their keys and modifier keys. */
 export const INTERACTIVE_TABS: { id: InteractiveTab; label: string; key?: string; help: string; mods?: [string, string][] }[] = [
-  { id: 'doors', label: 'Doors', key: 'J', help: 'Click a cell to place a door: rising, sliding or sinking, opening on touch, with a key or with a trigger.', mods: [['R', 'turn'], ['Ctrl', 'remove']] },
+  { id: 'doors', label: 'Doors', key: 'J', help: 'Click a cell to place a door: rising, sliding or sinking, opening on touch, with a key, or locked until an event opens it.', mods: [['R', 'turn'], ['Ctrl', 'remove']] },
   { id: 'breakables', label: 'Breakables', help: 'Click a cell or a wall to make it breakable: it shatters to rubble or into a broken version of itself.', mods: [['Ctrl', 'remove']] },
-  { id: 'triggers', label: 'Triggers', help: 'Pads that, when stepped on, open doors, break walls, retexture cells, play effects and reveal hidden entities.', mods: [['Ctrl', 'remove pad']] },
   { id: 'teleporter', label: 'Teleporter', key: 'T', help: 'Click the pad, then click where it sends the player.' },
   { id: 'exit', label: 'Exit', key: 'K', help: 'Click cells to mark the level exit. Click again to remove.' },
   { id: 'hazard', label: 'Hazard', help: 'Drag over cells to make them hurt.', mods: [['Ctrl', 'remove']] },
@@ -45,6 +46,7 @@ function Viewport({ visible }: { visible: boolean }) {
   const game = useGame();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const viewRef = useRef<MapView | null>(null);
+  const appliedPalette = useRef<Uint8Array | string | null>(null);
   const toolsRef = useRef<ToolController | null>(null);
 
   const project = useEditor((s) => s.project);
@@ -75,12 +77,25 @@ function Viewport({ visible }: { visible: boolean }) {
   }, [game]);
 
   useEffect(() => {
+    // The map's own colors, for every view that draws with its theme's palette.
+    if (project && appliedPalette.current !== (project.palette?.plt ?? project.baseLevel)) {
+      appliedPalette.current = project.palette?.plt ?? project.baseLevel;
+      game.setPaletteOverride(project.baseLevel, project.palette);
+    }
     if (project && viewRef.current) viewRef.current.sync({ project, documentId, revision, libraryRevision, group, layer, view, selection, pendingTeleporter, focus, selectedPath, walkingPath });
   }, [project, documentId, revision, libraryRevision, group, layer, view, selection, pendingTeleporter, focus, selectedPath, walkingPath, visible]);
 
   useEffect(() => {
     viewRef.current?.setGhost(null);
   }, [tool]);
+
+  // The Events tool shows the open event's places at once.
+  const eventId = useEditor((s) => s.event);
+  useEffect(() => {
+    if (tool !== 'events' || !project) return;
+    const e = project.events.find((x) => x.id === eventId);
+    viewRef.current?.setGhost(e ? { marks: eventMarks(project, e, group, layer) } : null);
+  }, [tool, eventId, project, revision, group, layer]);
 
   // Keyboard shortcuts for the builder.
   useEffect(() => {
@@ -114,8 +129,8 @@ function Viewport({ visible }: { visible: boolean }) {
         editor.select(null);
         editor.setSelectedPath(null);
         editor.setWalkingPath(null);
-        // A trigger action being placed is cancelled first; the next Esc leaves the tool.
-        if (editor.tool === 'interactive' && editor.triggerPick !== 'pads') return editor.setTriggerPick('pads');
+        // Picking for an event stops first; the next Esc leaves the tool.
+        if (editor.tool === 'events' && editor.eventPick) return editor.setEventPick(null);
         editor.setTool('select');
       } else if (key === 'delete' || key === 'backspace') {
         const sel = editor.selection;

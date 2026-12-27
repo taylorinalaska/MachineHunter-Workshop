@@ -7,6 +7,7 @@ import { useApp, useGame } from '../state/app.ts';
 import { useEditor } from '../state/editor.ts';
 import { Dialog, Field, NumberInput, TileCanvas, formatBytes } from '../ui/common.tsx';
 import { Icon } from '../ui/icons.tsx';
+import { CampaignsCard } from './Campaigns.tsx';
 
 /** Campaign order, for listing levels the way players know them. */
 const CAMPAIGN_ORDER: LevelId[] = [...bestiary.campaign.map((c) => c.level as LevelId), 'BOSS3MAP'];
@@ -196,6 +197,8 @@ export function Home() {
           </div>
         </div>
       </div>
+
+      <CampaignsCard ready={!!ready} />
 
       {recoverable.length > 0 && (
         <div className="card">

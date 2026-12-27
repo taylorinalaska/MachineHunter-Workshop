@@ -7,20 +7,39 @@ import { imagesToTiles, removeCustomTile } from '../editor/textures.ts';
 import { CATEGORY_LABELS, type EntityBase, type EntityCategory, type EntityInfo } from '../game/gamedata.ts';
 import { INTERACTIVE_TABS, TOOLS } from '../screens/Build.tsx';
 import { useApp, useGame } from '../state/app.ts';
-import { type TriggerPick, useEditor } from '../state/editor.ts';
+import { useEditor } from '../state/editor.ts';
 import { EntityThumb, Field, NumberInput, TileCanvas } from '../ui/common.tsx';
 import { Icon } from '../ui/icons.tsx';
 import { projectLooks, typeName } from '../game/looks.ts';
 import { CustomTypeDialog, canCustomize, newCustomType } from './CustomType.tsx';
 import { CustomEffectDialog, particleName } from './CustomEffect.tsx';
 import { LockSelect } from './LockSelect.tsx';
-import { doorsWithLock, freeSwitchChannel, triggerName } from '../editor/doors.ts';
-import { describeAction, ensureTrigger, padCount, removeTrigger, triggerChannels } from '../editor/triggers.ts';
-import { CUSTOM_EFFECT_TYPE, type CustomEffect, type CustomType, type DoorStyle, KEY_COUNT, type Trigger, type TriggerFaces } from '@mh/core';
+import { CUSTOM_EFFECT_TYPE, type CustomEffect, type CustomType, type DoorStyle } from '@mh/core';
+import { EventsPanel } from './Events.tsx';
 import { WalkButton } from './WalkButton.tsx';
+import { borrowEntity, borrowLevelCell, borrowLevelTile, borrowPlan, entityReady, entitySlots, homeLevel, levelChoices, pruneBorrowed } from '../editor/borrow.ts';
 import { useChecks } from './Inspector.tsx';
 
 /* ------------------------------------------------------------ materials */
+
+/** Which level's tiles or props to show: this map's own (when `mine` is given), or any level's. */
+function LevelFrom({ value, onChange, mine }: { value: string; onChange: (level: string) => void; mine?: string }) {
+  const game = useGame();
+  const base = useEditor((s) => s.project!.baseLevel);
+  return (
+    <Field label="From">
+      <select value={value} onChange={(e) => onChange(e.target.value)}>
+        {mine && <option value="map">{mine}</option>}
+        {levelChoices(game).map((l) => (
+          <option key={l.id} value={l.id}>
+            {l.title}
+            {l.id === base ? ' · theme' : ''}
+          </option>
+        ))}
+      </select>
+    </Field>
+  );
+}
 
 /** Adds pictures to the map's tile bank and shows how much room is left. */
 function TextureBank() {
@@ -101,7 +120,7 @@ function TextureBank() {
   );
 }
 
-function Materials({ show, floorLabel = 'Floor', wallLabel = 'Wall' }: { show: 'both' | 'floor' | 'wall'; floorLabel?: string; wallLabel?: string }) {
+export function Materials({ show, floorLabel = 'Floor', wallLabel = 'Wall' }: { show: 'both' | 'floor' | 'wall'; floorLabel?: string; wallLabel?: string }) {
   const game = useGame();
   const project = useEditor((s) => s.project)!;
   const brush = useEditor((s) => s.brush);
@@ -114,7 +133,20 @@ function Materials({ show, floorLabel = 'Floor', wallLabel = 'Wall' }: { show: '
     else if (tool === 'wall') setTarget('wall');
   }, [show, tool]);
   const level = project.baseLevel;
+  const editLibrary = useEditor((s) => s.editLibrary);
+  const toast = useApp((s) => s.toast);
+  const [from, setFrom] = useState<string>('map');
   const pick = (tile: number) => setBrush(target === 'floor' ? { floorTile: tile } : { wallTile: tile });
+  const borrow = (tile: number) => {
+    try {
+      let index = 0;
+      editLibrary((p) => void (index = borrowLevelTile(p, game, from, tile)));
+      pick(index);
+    } catch (error) {
+      toast((error as Error).message, 'error');
+    }
+  };
+  const foreign = from !== 'map' && game.levels.some((l) => l.id === from) ? game.level(from).tiles : null;
   return (
     <>
       <div className="swatches">
@@ -138,13 +170,20 @@ function Materials({ show, floorLabel = 'Floor', wallLabel = 'Wall' }: { show: '
         )}
       </div>
       <TextureBank />
+      <LevelFrom value={from} onChange={setFrom} mine="This map" />
       <div className="tile-grid">
-        {project.tiles.map((tile, i) => (
-          <button key={i} className={`tile ${brush.floorTile === i ? 'selected' : ''} ${brush.wallTile === i ? 'selected alt' : ''}`} onClick={() => pick(i)} title={i >= project.baseTileCount ? `Tile ${i} (imported)` : `Tile ${i}`}>
-            <TileCanvas game={game} level={level} tile={tile} />
-            {i >= project.baseTileCount && <span className="badge">new</span>}
-          </button>
-        ))}
+        {foreign
+          ? foreign.map((tile, i) => (
+              <button key={`${from}${i}`} className="tile" onClick={() => borrow(i)} title={`${from} tile ${i}: add to this map`}>
+                <TileCanvas game={game} level={from} tile={tile} />
+              </button>
+            ))
+          : project.tiles.map((tile, i) => (
+              <button key={i} className={`tile ${brush.floorTile === i ? 'selected' : ''} ${brush.wallTile === i ? 'selected alt' : ''}`} onClick={() => pick(i)} title={i >= project.baseTileCount ? `Tile ${i} (added)` : `Tile ${i}`}>
+                <TileCanvas game={game} level={level} tile={tile} />
+                {i >= project.baseTileCount && <span className="badge">new</span>}
+              </button>
+            ))}
       </div>
     </>
   );
@@ -320,12 +359,15 @@ function EntityPalette() {
   useEditor((s) => s.revision);
   const looks = projectLooks(project);
   const level = project.baseLevel;
+  const editLibrary = useEditor((s) => s.editLibrary);
+  const [from, setFrom] = useState<string>('map');
   const list = useMemo(() => {
     const q = search.trim().toLowerCase();
     const rows: EntityRow[] = [];
     const matching = game.entities
       .filter((e) => (q ? e.name.toLowerCase().includes(q) || typeName(game, project, e.type).toLowerCase().includes(q) || String(e.type) === q : category === 'all' || e.category === category))
-      .map((e) => ({ e, available: game.entityAvailableIn(e.type, level) }))
+      .filter((e) => from === 'map' || game.entityAvailableIn(e.type, from))
+      .map((e) => ({ e, available: entityReady(project, game, e.type) }))
       .sort((a, b) => Number(b.available) - Number(a.available) || a.e.type - b.e.type);
     for (const { e, available } of matching) {
       const base = available ? game.entityBase(e.type, level) : null;
@@ -335,18 +377,40 @@ function EntityPalette() {
     }
     return rows;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [game, category, search, level, project.customTypes.length]);
+  }, [game, category, search, level, from, project.customTypes.length, project.borrowedSprites]);
   // What a new custom enemy can start from: anything that fights and is drawn in this theme.
   const bases = useMemo(() => game.entities.filter((e) => canCustomize(e) && game.entityAvailableIn(e.type, level) && !project.customTypes.some((t) => t.type === e.type)), [game, level, project.customTypes]);
   const customCount = project.customTypes.length + project.effects.length;
   const selected = game.entity(brush.entityType);
   const selectedCustom = project.customTypes.find((t) => t.type === brush.entityType);
-  const pick = (e: EntityInfo, withBase = false) => setBrush({ entityType: e.type, entityBehavior: e.behaviors[0]?.selector ?? 0, entityWeapon: 0, entityWithBase: withBase, effect: null });
+  const choose = (e: EntityInfo, withBase = false) => setBrush({ entityType: e.type, entityBehavior: e.behaviors[0]?.selector ?? 0, entityWeapon: 0, entityWithBase: withBase, effect: null });
+  // An entity the theme does not draw brings its sprites from a level that does.
+  const pick = (e: EntityInfo, withBase = false) => {
+    if (entityReady(project, game, e.type)) return choose(e, withBase);
+    const source = from !== 'map' ? from : game.entityAvailableIn(e.type, level) ? level : homeLevel(game, e.type);
+    if (!source) return choose(e, withBase);
+    const plan = borrowPlan(project, game, e.type, source);
+    const taken = new Set(plan.filter((p) => p.replaces).map((p) => p.slot));
+    const placed = new Set<number>();
+    for (const g of project.groups) for (const l of g.layers) for (const x of l.entities) placed.add(x.type);
+    const hurt = [...placed].filter((t) => t !== e.type && entitySlots(game, t, level).some((n) => taken.has(n.slot)) && !project.customTypes.some((c) => c.type === t));
+    if (hurt.length && !window.confirm(`${e.name} brings its sprites from ${source}. They take the place of the sprites of ${hurt.map((t) => typeName(game, project, t)).join(', ')}, already in this map, which will then look wrong. Use it anyway?`)) return;
+    try {
+      editLibrary((p) => {
+        pruneBorrowed(p, game);
+        borrowEntity(p, game, e.type, source);
+      });
+      choose(e, withBase);
+    } catch (error) {
+      useApp.getState().toast(`Could not bring its sprites: ${(error as Error).message}`, 'error');
+    }
+  };
   return (
     <>
       <div className="row" style={{ marginBottom: 8 }}>
         <input className="grow" placeholder="Search entities…" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
+      {category !== 'custom' && <LevelFrom value={from} onChange={setFrom} mine="All" />}
       {!search && (
         <div className="tabs">
           <button className={`custom-tab ${category === 'custom' ? 'active' : ''}`} onClick={() => setCategory('custom')} title="Your own enemies and effects">
@@ -442,7 +506,7 @@ function EntityPalette() {
               onClick={() => pick(e, withBase)}
               title={
                 !available
-                  ? `${e.name}: its sprites (${e.sprite}) are not loaded by the ${level} theme, so it would be invisible or wrong in game`
+                  ? `${e.name}: its sprites come from ${from !== 'map' ? from : (homeLevel(game, e.type) ?? 'another level')}; picking it brings them into this map`
                   : withBase
                     ? `${e.name} together with the piece of scenery it stands on in ${level} (cell ${base!.definitionId})`
                     : bare
@@ -460,7 +524,7 @@ function EntityPalette() {
                   {e.descriptor?.maxHealth ? ` · ${e.descriptor.maxHealth} HP` : ''}
                 </small>
               </span>
-              {!available && <span className="pill warn">other theme</span>}
+              {!available && <span className="pill warn">{from !== 'map' ? from : (homeLevel(game, e.type) ?? 'other theme')}</span>}
               {withBase && <span className="pill ok">complete</span>}
             </button>
           );
@@ -500,16 +564,15 @@ function EntityPalette() {
 /* ---------------------------------------------------------------- doors */
 
 function DoorOptions() {
-  const project = useEditor((s) => s.project)!;
   const brush = useEditor((s) => s.brush);
   const setBrush = useEditor((s) => s.setBrush);
   useEditor((s) => s.revision);
   return (
     <>
       <Field label="Opens">
-        <LockSelect project={project} value={brush.doorLock} onChange={(doorLock) => setBrush({ doorLock })} />
+        <LockSelect value={brush.doorLock} onChange={(doorLock) => setBrush({ doorLock })} />
       </Field>
-      <Field label="Opens by">
+      <Field label="Motion">
         <select value={brush.doorStyle} onChange={(e) => setBrush({ doorStyle: e.target.value as DoorStyle })}>
           <option value="rise">Rising</option>
           <option value="slide">Sliding</option>
@@ -522,7 +585,6 @@ function DoorOptions() {
           <option value="ew">East–west</option>
         </select>
       </Field>
-      {brush.doorLock >= 1 && brush.doorLock <= KEY_COUNT && <p className="hint">Key {brush.doorLock} is in Entities → Pickups.</p>}
       <Materials show="wall" wallLabel="Door" />
     </>
   );
@@ -584,136 +646,6 @@ function BreakableOptions() {
   );
 }
 
-/* ------------------------------------------------------------- triggers */
-
-const PICKS: { pick: TriggerPick; label: string; icon: string }[] = [
-  { pick: 'break', label: 'Break', icon: 'erase' },
-  { pick: 'retexture', label: 'Retexture', icon: 'paint' },
-  { pick: 'effect', label: 'Effect', icon: 'spark' },
-  { pick: 'reveal', label: 'Reveal', icon: 'entity' },
-];
-
-function TriggerOptions() {
-  const game = useGame();
-  const project = useEditor((s) => s.project)!;
-  const channel = useEditor((s) => s.trigger);
-  const pick = useEditor((s) => s.triggerPick);
-  const setTrigger = useEditor((s) => s.setTrigger);
-  const setTriggerPick = useEditor((s) => s.setTriggerPick);
-  const edit = useEditor((s) => s.edit);
-  const brush = useEditor((s) => s.brush);
-  useEditor((s) => s.revision);
-  const channels = triggerChannels(project);
-  const trigger = channel !== null ? project.triggers.find((t) => t.channel === channel) : undefined;
-  const level = project.baseLevel;
-
-  // The open trigger may have gone (undo, deleted): fall back to the first.
-  useEffect(() => {
-    if (channel !== null && !channels.includes(channel)) setTrigger(channels[0] ?? null);
-    else if (channel === null && channels.length) setTrigger(channels[0]);
-  }, [channel, channels.join(), setTrigger]);
-
-  const create = () => {
-    const free = freeSwitchChannel(project);
-    if (free === null) return useApp.getState().toast('The game has room for 26 triggers.', 'error');
-    edit((p) => void ensureTrigger(p, free));
-    setTrigger(free);
-  };
-  const change = (mutate: (t: Trigger) => void) => edit((p) => mutate(ensureTrigger(p, channel!)));
-  const doors = channel !== null ? doorsWithLock(project, channel) : 0;
-
-  return (
-    <>
-      <div className="row" style={{ marginBottom: 8 }}>
-        <select className="grow" value={channel ?? ''} onChange={(e) => setTrigger(Number(e.target.value))} disabled={!channels.length}>
-          {!channels.length && <option value="">No triggers</option>}
-          {channels.map((c) => (
-            <option key={c} value={c}>
-              {triggerName(project, c)}
-            </option>
-          ))}
-        </select>
-        <button className="small" onClick={create} title="New trigger">
-          <Icon name="plus" size={13} /> New
-        </button>
-      </div>
-      {channel !== null && (
-        <>
-          <Field label="Name">
-            <input value={trigger?.name ?? triggerName(project, channel)} maxLength={32} onChange={(e) => change((t) => void (t.name = e.target.value))} />
-          </Field>
-          <label className="check" style={{ margin: '2px 0 8px' }}>
-            <input type="checkbox" checked={trigger?.once ?? false} onChange={(e) => change((t) => void (t.once = e.target.checked))} /> Only once
-          </label>
-          <div className="trigger-summary">
-            <span className={pick === 'pads' ? 'active' : ''} role="button" onClick={() => setTriggerPick('pads')}>
-              <Icon name="marker" size={13} /> {padCount(project, channel)} pad{padCount(project, channel) === 1 ? '' : 's'}
-            </span>
-            <span>
-              <Icon name="door" size={13} /> {doors} door{doors === 1 ? '' : 's'}
-            </span>
-          </div>
-          <h3 className="section-title" style={{ marginTop: 12 }}>
-            Actions
-          </h3>
-          <div className="action-list">
-            {(trigger?.actions ?? []).map((a, i) => (
-              <div key={i} className="action-row">
-                <span className="grow">{describeAction(project, game, a)}</span>
-                {a.kind === 'retexture' && (
-                  <>
-                    <select value={a.faces} onChange={(e) => change((t) => void ((t.actions[i] as typeof a).faces = e.target.value as TriggerFaces))} title="Which faces">
-                      <option value="walls">Walls</option>
-                      <option value="floor">Floor</option>
-                      <option value="all">All</option>
-                    </select>
-                    <button className="tile small-tile" title="Use the chosen texture" onClick={() => change((t) => void ((t.actions[i] as typeof a).tile = brush.wallTile))}>
-                      <TileCanvas game={game} level={level} tile={project.tiles[a.tile & 0x3fff]} />
-                    </button>
-                  </>
-                )}
-                {a.kind === 'effect' && (
-                  <select value={a.effect} onChange={(e) => change((t) => void ((t.actions[i] as typeof a).effect = Number(e.target.value)))}>
-                    {project.effects.map((f) => (
-                      <option key={f.id} value={f.id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <button className="small ghost icon" title="Remove" onClick={() => change((t) => void t.actions.splice(i, 1))}>
-                  <Icon name="close" size={13} />
-                </button>
-              </div>
-            ))}
-            {!trigger?.actions.length && <div className="empty">None yet</div>}
-          </div>
-          <div className="add-actions">
-            {PICKS.map((p) => (
-              <button key={p.pick} className={`small ${pick === p.pick ? 'primary' : ''}`} onClick={() => setTriggerPick(pick === p.pick ? 'pads' : p.pick)} title={`Add: click the map`}>
-                <Icon name={p.icon} size={13} /> {p.label}
-              </button>
-            ))}
-          </div>
-          {pick !== 'pads' && <p className="hint" style={{ marginTop: 6 }}>Click the map. Esc cancels.</p>}
-          {pick === 'retexture' && <Materials show="wall" wallLabel="New texture" />}
-          <button
-            className="small danger"
-            style={{ marginTop: 12 }}
-            onClick={() => {
-              if (!window.confirm(`Delete "${triggerName(project, channel)}", its pads and its actions? Its doors will open on touch.`)) return;
-              edit((p) => removeTrigger(p, channel));
-              setTrigger(null);
-            }}
-          >
-            <Icon name="trash" size={14} /> Delete trigger
-          </button>
-        </>
-      )}
-    </>
-  );
-}
-
 /* ---------------------------------------------------------------- hazard */
 
 function HazardOptions() {
@@ -742,7 +674,6 @@ function InteractivePanel() {
       </div>
       {tab === 'doors' && <DoorOptions />}
       {tab === 'breakables' && <BreakableOptions />}
-      {tab === 'triggers' && <TriggerOptions />}
       {tab === 'hazard' && <HazardOptions />}
     </>
   );
@@ -779,16 +710,19 @@ function PropLibrary() {
   const libraryRevision = useEditor((s) => s.libraryRevision);
   const [source, setSource] = useState<'retail' | 'project' | 'models'>(project.models.length ? 'models' : 'retail');
   const [category, setCategory] = useState<PropCategory>('block');
-  const level = project.baseLevel;
+  const base = project.baseLevel;
+  const [level, setLevel] = useState<string>(base);
 
   // Props built in the Workshop are compiled the way the map compiler does it, so their thumbnails show baked textures.
   const composer = useMemo(
-    () => (project.models.length ? new ProjectComposer(project, { preview: true, opaqueZeroIndex: game.level(level).opaqueZeroIndex }) : null),
+    () => (project.models.length ? new ProjectComposer(project, { preview: true, opaqueZeroIndex: game.level(base).opaqueZeroIndex }) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [project, libraryRevision, game, level],
+    [project, libraryRevision, game, base],
   );
   const definitions = composer?.definitions ?? project.definitions;
-  const thumbs = sharedPropThumbs(level, game.level(level).palette, composer?.tiles ?? project.tiles);
+  const thumbs = sharedPropThumbs(base, game.level(base).palette, composer?.tiles ?? project.tiles);
+  // Another level's cells are drawn with its own tiles and colors.
+  const retailThumbs = level === base ? thumbs : sharedPropThumbs(level, game.level(level).palette, game.level(level).tiles);
 
   // Distinct shapes of the theme level's own cells, most used first.
   const retail = useMemo(() => {
@@ -818,7 +752,7 @@ function PropLibrary() {
     const existing = project.definitionSources.indexOf(`${level} #${id}`);
     if (existing > 0) return setBrush({ prop: existing });
     let added = 0;
-    editLibrary((p) => void (added = importProp(p, level, id, def)));
+    editLibrary((p) => void (added = importProp(p, level, id, level === base ? def : borrowLevelCell(p, game, level, def))));
     setBrush({ prop: added });
   };
 
@@ -854,7 +788,7 @@ function PropLibrary() {
           Custom{project.models.length ? <small>{project.models.length}</small> : null}
         </button>
         <button className={source === 'retail' ? 'active' : ''} onClick={() => setSource('retail')}>
-          {level} <small>{retail.length}</small>
+          Game <small>{retail.length}</small>
         </button>
         <button className={source === 'project' ? 'active' : ''} onClick={() => setSource('project')}>
           In this map <small>{mine.length}</small>
@@ -881,6 +815,7 @@ function PropLibrary() {
         </>
       ) : (
         <>
+          {source === 'retail' && <LevelFrom value={level} onChange={setLevel} />}
           <div className="tabs">
             {PROP_CATEGORIES.map((c) => (
               <button key={c.id} className={category === c.id ? 'active' : ''} disabled={!counts[c.id]} onClick={() => setCategory(c.id)} title={c.hint}>
@@ -891,8 +826,8 @@ function PropLibrary() {
           <div className="prop-grid">
             {list.slice(0, 400).map(({ id, def, height, uses }) => (
               <PropThumb
-                key={`${source}${id}`}
-                thumbs={thumbs}
+                key={`${source}${level}${id}`}
+                thumbs={source === 'retail' ? retailThumbs : thumbs}
                 def={def}
                 selected={source === 'project' ? brush.prop === id : project.definitionSources[brush.prop] === `${level} #${id}`}
                 title={`${source === 'project' ? (project.definitionSources[id] ?? `Prop ${id}`) : `${level} cell ${id}`}${height > 0.03 ? ` · ${height.toFixed(2)} cells tall` : ''}${uses ? ` · used ${uses}× in ${level}` : ''}`}
@@ -1142,6 +1077,7 @@ export function Catalog() {
         {tool === 'prop' && <PropLibrary />}
         {tool === 'light' && <LightOptions />}
         {tool === 'interactive' && <InteractivePanel />}
+        {tool === 'events' && <EventsPanel />}
       </div>
     </div>
   );

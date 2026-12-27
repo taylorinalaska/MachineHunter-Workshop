@@ -1,5 +1,5 @@
 /** Right-hand panel of the builder: areas and layers, the selection, map settings and checks. */
-import { type CellBehaviorSpec, DEFAULT_BREAKABLE, type Entity, type Issue, MAX_GROUPS, type MapProject, PATH_BACK_AND_FORTH, PATH_ONCE, PATH_ZONE, allocateId, compileProject, CompileError, createLayer, resizeLayer, validateProject, KEY_COUNT, KEY_PICKUP_TYPES, TEXTURE_MASKED, withLayerConnections } from '@mh/core';
+import { type CellBehaviorSpec, DEFAULT_BREAKABLE, type Entity, type Issue, MAX_GROUPS, type MapProject, PATH_BACK_AND_FORTH, PATH_ONCE, PATH_ZONE, allocateId, compileProject, CompileError, createLayer, resizeLayer, validateProject, KEY_COUNT, KEY_PICKUP_TYPES, LOCK_EVENTS, type MapEvent, TEXTURE_MASKED, isLockedDoor, withLayerConnections } from '@mh/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { givePath } from '../actions.ts';
@@ -7,7 +7,10 @@ import { createPath, describeCell, pillarFloor, removeGroup, removeLayer } from 
 import { projectLooks, typeName } from '../game/looks.ts';
 import { CustomEffectDialog, particleName } from './CustomEffect.tsx';
 import { LockSelect } from './LockSelect.tsx';
-import { doorsWithLock, freeSwitchChannel, mapSwitches, switchNumber } from '../editor/doors.ts';
+import { MapColorsDialog } from './MapColors.tsx';
+import { MapSoundsDialog } from './MapSounds.tsx';
+import { eventsOpening } from '../editor/doors.ts';
+import { addEvent, eventsAt, eventsWithEntity } from '../editor/events.ts';
 import type { CustomEffect, DoorStyle } from '@mh/core';
 import { audioFileToWav, playRaw, playWav, wavSeconds } from '../game/audio.ts';
 import { useApp, useGame } from '../state/app.ts';
@@ -401,7 +404,8 @@ function EntityDetails({ selection }: { selection: Extract<Selection, { kind: 'e
           )}
         </div>
       )}
-      <label className="check" style={{ margin: '6px 0' }} title="Appears only when a trigger enables it">
+      <EventLinks events={eventsWithEntity(project, selection.group, selection.layer, selection.id)} />
+      <label className="check" style={{ margin: '6px 0' }} title="Appears only when an event reveals it">
         <input type="checkbox" checked={entity.disabled} onChange={(e) => change({ disabled: e.target.checked })} /> Starts disabled
       </label>
       {info?.pickup && <p className="hint">{info.pickup.operation}</p>}
@@ -626,10 +630,6 @@ function CellDetails({ selection }: { selection: Extract<Selection, { kind: 'cel
             else if (kind === 'plain') setBehavior({ kind: 'plain' });
             else if (kind === 'teleporter') setBehavior({ kind: 'teleporter', group: selection.group, layer: selection.layer, x: selection.x, y: selection.y, facing: null });
             else if (kind === 'door') setBehavior({ kind: 'door', lock: 0, tile: wallTile, facing: 'ns', style: useEditor.getState().brush.doorStyle });
-            else if (kind === 'switch') {
-              const channel = freeSwitchChannel(project);
-              if (channel !== null) setBehavior({ kind: 'switch', channel });
-            }
           }}
         >
           <option value="none">{cell.prop && !s ? "Prop's own" : 'None'}</option>
@@ -638,16 +638,15 @@ function CellDetails({ selection }: { selection: Extract<Selection, { kind: 'cel
           <option value="hazard">Damage floor</option>
           <option value="breakable">Breakable</option>
           {(s?.kind === 'floor' || b?.kind === 'door') && <option value="door">Door</option>}
-          {(s?.kind === 'floor' || b?.kind === 'switch') && <option value="switch">Trigger pad</option>}
           {cell.prop > 0 && !s && <option value="plain">Nothing</option>}
         </select>
       </Field>
       {b?.kind === 'door' && (
         <>
           <Field label="Opens">
-            <LockSelect project={project} value={b.lock} onChange={(lock) => setBehavior({ ...b, lock })} />
+            <LockSelect value={b.lock} onChange={(lock) => setBehavior({ ...b, lock })} />
           </Field>
-          <Field label="Opens by">
+          <Field label="Motion">
             <select value={b.style ?? 'sink'} onChange={(e) => setBehavior({ ...b, style: e.target.value as DoorStyle })}>
               <option value="rise">Rising</option>
               <option value="slide">Sliding</option>
@@ -671,27 +670,32 @@ function CellDetails({ selection }: { selection: Extract<Selection, { kind: 'cel
             </div>
           </Field>
           {b.lock >= 1 && b.lock <= KEY_COUNT && !project.groups.some((g) => g.layers.some((l) => l.entities.some((e) => e.type === KEY_PICKUP_TYPES[b.lock - 1]))) && <p className="hint warn-text">This door needs Key {b.lock}, but that key isn't placed in the map.</p>}
-          {b.lock > KEY_COUNT && !mapSwitches(project).some((sw) => sw.channel === b.lock) && <p className="hint warn-text">Switch {switchNumber(b.lock)} isn't placed yet.</p>}
+          {isLockedDoor(b.lock) && !eventsOpening(project, selection.group, selection.layer, selection.x, selection.y).length && (
+            <div className="row" style={{ marginTop: 4 }}>
+              <span className="hint warn-text grow">No event opens it.</span>
+              <button
+                className="small"
+                onClick={() => {
+                  const editor = useEditor.getState();
+                  let id = -1;
+                  edit((p) => {
+                    id = addEvent(p, 'switch', { group: selection.group, layer: selection.layer });
+                    const e = p.events.find((x) => x.id === id)!;
+                    const open = e.actions[0];
+                    if (open.kind === 'doors') open.cells.push({ x: selection.x, y: selection.y });
+                  });
+                  editor.setTool('events');
+                  editor.setEvent(id);
+                  editor.setEventPick({ list: 'when', index: 0 });
+                }}
+              >
+                <Icon name="bolt" size={13} /> Add event
+              </button>
+            </div>
+          )}
         </>
       )}
-      {b?.kind === 'switch' && (
-        <>
-          <Field label="Trigger">
-            <LockSelect project={project} value={b.channel} onChange={(channel) => setBehavior({ kind: 'switch', channel })} allowTouch={false} allowKeys={false} />
-          </Field>
-          <button
-            className="small"
-            onClick={() => {
-              const editor = useEditor.getState();
-              editor.setTool('interactive');
-              editor.setBrush({ interactive: 'triggers' });
-              editor.setTrigger(b.channel);
-            }}
-          >
-            Edit trigger
-          </button>
-        </>
-      )}
+      <EventLinks events={eventsAt(project, selection.group, selection.layer, selection.x, selection.y)} />
       {b?.kind === 'hazard' && (
         <Field label="Damage">
           <NumberInput value={b.damage} min={1} max={254} onChange={(damage) => setBehavior({ kind: 'hazard', damage })} />
@@ -798,6 +802,8 @@ function SelectionBlock() {
 
 function MapSettings() {
   const project = useEditor((s) => s.project)!;
+  const [colors, setColors] = useState(false);
+  const [sounds, setSounds] = useState(false);
   const edit = useEditor((s) => s.edit);
   useEditor((s) => s.revision);
   return (
@@ -812,9 +818,22 @@ function MapSettings() {
       <Field label="Exit">
         <select value={project.exitRule} onChange={(e) => edit((p) => void (p.exitRule = e.target.value as MapProject['exitRule']))}>
           <option value="unconditional">Always open</option>
-          <option value="inherit">After the mission goals</option>
+          <option value="events">Opened by an event</option>
+          <option value="inherit">Theme's mission goals</option>
         </select>
       </Field>
+      <Field label="Colors">
+        <button className="small" onClick={() => setColors(true)}>
+          {project.palette ? `${project.palette.colors.length} changed` : 'Theme'}
+        </button>
+      </Field>
+      {colors && <MapColorsDialog onClose={() => setColors(false)} />}
+      <Field label="Sounds">
+        <button className="small" onClick={() => setSounds(true)}>
+          {project.soundSet.length ? `Theme + ${project.soundSet.length}` : 'Theme'}
+        </button>
+      </Field>
+      {sounds && <MapSoundsDialog onClose={() => setSounds(false)} />}
     </div>
   );
 }
@@ -891,5 +910,26 @@ export function Inspector() {
       <MapSettings />
       <Checks />
     </div>
+  );
+}
+
+/** The events that use a cell or entity, each opening in the Events tool. */
+function EventLinks({ events }: { events: MapEvent[] }) {
+  if (!events.length) return null;
+  const open = (id: number) => {
+    const editor = useEditor.getState();
+    editor.setTool('events');
+    editor.setEvent(id);
+  };
+  return (
+    <Field label="Events" stack>
+      <div className="row wrap" style={{ gap: 4 }}>
+        {events.map((e) => (
+          <button key={e.id} className="small" onClick={() => open(e.id)}>
+            <Icon name="bolt" size={13} /> {e.name}
+          </button>
+        ))}
+      </div>
+    </Field>
   );
 }

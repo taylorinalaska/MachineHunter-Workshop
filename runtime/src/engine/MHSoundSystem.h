@@ -12,6 +12,8 @@ int MH_STDCALL MHSoundPlayWavEntity(mh_u32 handle,mh_u32 source_ptr,mh_u32 owner
 int MH_STDCALL MHSoundStopWav(mh_u32 handle);
 /* Ensure collection voices exist before the game's native pickup event queues them. */
 void MH_STDCALL MHSoundPrepareKeyPickups(void);
+/* Load a retail sound effect into its slot if it is not loaded yet; nonzero when loaded. */
+int MH_STDCALL MHSoundEnsureRetail(mh_u32 effect);
 /* Load a retail feedback clip on demand, then use the native speech queue. */
 int MH_STDCALL MHSoundDoorFeedback(mh_u32 effect_id,const char *sample_name);
 #endif

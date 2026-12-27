@@ -23,9 +23,10 @@ import type { Edge, TeleporterTarget, RampDirection, RampHalf } from '../map/def
 import { type CellDefinition, type TextureCycle, type TextureScroll, emptyDefinition, lightingSize } from '../map/model.ts';
 import { check } from '../util/binary.ts';
 import type { PropModel } from './prop-model.ts';
+import type { MapEvent } from './events.ts';
 
 export const PROJECT_FORMAT = 'mh-map-project';
-export const PROJECT_VERSION = 6;
+export const PROJECT_VERSION = 7;
 
 /** Lattice light value new layers start with (0..31; the engine halves it, then adds 4). */
 export const DEFAULT_LIGHT = 14;
@@ -163,21 +164,14 @@ export type CellBehaviorSpec =
   /**
    * A door: a panel a quarter of a cell thick across the middle of the cell,
    * standing on the cell's own floor, as the retail doors are. Walking into
-   * the cell (or a switch) sinks it into the floor; it stays down about two
-   * seconds and comes back up. `facing` is the way you walk through: 'ns'
-   * north-south (the panel runs east-west) or 'ew'. `lock` 0 opens on touch;
-   * 1..5 needs that key (the five access-channel pickups);
-   * `SWITCH_CHANNEL_FIRST` and up opens only once the switch with that channel
-   * has been stepped on, and on touch after that. Next to another door with
-   * the same lock and facing, along the panel, it opens as a pair.
+   * the cell opens it; it stays open about two seconds and closes again.
+   * `facing` is the way you walk through: 'ns' north-south (the panel runs
+   * east-west) or 'ew'. `lock` 0 opens on touch; 1..5 needs that key (the
+   * five access-channel pickups); `LOCK_EVENTS` is locked until an event
+   * opens it, and opens on touch after that. Next to another door with the
+   * same lock and facing, along the panel, it opens as a pair.
    */
   | { kind: 'door'; lock: number; tile: number; facing: 'ns' | 'ew'; style?: DoorStyle }
-  /**
-   * A trigger pad: stepping on it fires the trigger with this channel (see
-   * `Trigger`). It opens, and unlocks, the doors with `lock === channel`, then
-   * runs the trigger's actions.
-   */
-  | { kind: 'switch'; channel: number }
   /** Remove whatever behavior the underlying prop has. */
   | { kind: 'plain' };
 
@@ -189,7 +183,7 @@ export type CellBehaviorSpec =
  */
 export type DoorStyle = 'rise' | 'slide' | 'sink';
 
-/** Door locks: 1..5 are the keys; switches use the channels after them, up to 31. */
+/** Door locks: 1..5 are the keys; the access channels after them (to 31) are given to doors that events open. */
 export const KEY_COUNT = 5;
 export const SWITCH_CHANNEL_FIRST = 6;
 export const SWITCH_CHANNEL_LAST = 31;
@@ -198,37 +192,8 @@ export const KEY_PICKUP_TYPES = [70, 72, 73, 71, 69] as const;
 /** Steps a door takes to open; with the open floor at the end the chain stays within the engine's 16. */
 export const DOOR_STEPS = 8;
 
-/* --------------------------------------------------------------- triggers */
-
 /** Which faces a texture change applies to: upright ones (walls, sides), level ones (floors, tops), or all. */
 export type TriggerFaces = 'walls' | 'floor' | 'all';
-
-/**
- * Something a trigger does, run by the Workshop runtime. Places are cells
- * of a layer, except effects, which stand at a point (`x`, `y` in 1/256 cell).
- */
-export type TriggerAction =
-  /** Break a breakable cell as if it had been shot to pieces: its effect, its sound, what it turns into. */
-  | { kind: 'break'; group: number; layer: number; x: number; y: number }
-  /** Give a cell's faces another tile; the cell otherwise stays as it is. */
-  | { kind: 'retexture'; group: number; layer: number; x: number; y: number; tile: number; faces: TriggerFaces }
-  /** Play one of the map's effects (`CustomEffect.id`) once, at a point. */
-  | { kind: 'effect'; group: number; layer: number; x: number; y: number; effect: number }
-  /** Make an entity that starts disabled appear (`Entity.id`). */
-  | { kind: 'reveal'; group: number; layer: number; entity: number };
-
-/**
- * What stepping on a trigger pad does. Pads are cells with the behavior
- * `{ kind: 'switch', channel }`; doors with `lock === channel` open too.
- */
-export interface Trigger {
-  /** `SWITCH_CHANNEL_FIRST`..`SWITCH_CHANNEL_LAST`. */
-  channel: number;
-  name: string;
-  /** Fire only the first time a pad is stepped on; otherwise every time. */
-  once: boolean;
-  actions: TriggerAction[];
-}
 
 /**
  * Props standing on top of whatever else is in the cell. When `breakable`,
@@ -309,6 +274,27 @@ export interface ProjectSound {
   id: number;
   name: string;
   wav: Uint8Array;
+}
+
+/**
+ * Sprites of another level, for entities its theme does not load: a retail
+ * sprite container remapped to this map's palette, put into its runtime slot.
+ */
+/** The map's own colors: level colors (source indices 48..159) replaced, and the .PLT that results (see colors.ts). */
+export interface MapPalette {
+  /** [source index, r, g, b] */
+  colors: [number, number, number, number][];
+  /** The resulting .PLT (1024 bytes) and .BRT. */
+  plt: Uint8Array;
+  brt: Uint8Array;
+}
+
+export interface BorrowedSprite {
+  slot: number;
+  /** Where it comes from, "LEVEL:CONTAINER.B". */
+  source: string;
+  /** The container (.B), in this map's colors. */
+  data: Uint8Array;
 }
 
 /**
@@ -441,8 +427,12 @@ export interface MapProject {
   /** Retail level that supplies the palette, sprite set, music and mission slot. */
   baseLevel: LevelId;
   initialGroup: number;
-  /** 'unconditional' opens the exit immediately; 'inherit' keeps the base level's mission rules. */
-  exitRule: 'inherit' | 'unconditional';
+  /**
+   * When the exit cells let the player out. 'unconditional': always.
+   * 'inherit': after the base level's mission goals. 'events': once an
+   * event opens the exit. Without 'inherit', the theme's goals do nothing.
+   */
+  exitRule: 'inherit' | 'unconditional' | 'events';
   briefing: Briefing;
   groups: ProjectGroup[];
   /** Prop library; index is the ID used by `layer.cells`. Entry 0 is always empty. */
@@ -464,10 +454,16 @@ export interface MapProject {
   sounds: ProjectSound[];
   /** Retail entity types made over for this map. Absent before version 4. */
   customTypes: CustomType[];
+  /** Sprites brought from other levels, for their entities. */
+  borrowedSprites: BorrowedSprite[];
+  /** The map's own colors, or null for the theme's. */
+  palette: MapPalette | null;
+  /** Game sound effects loaded with the map besides the theme's own. */
+  soundSet: number[];
   /** Effects made for this map. Absent before version 4. */
   effects: CustomEffect[];
-  /** What trigger pads do, by channel. Absent before version 6. */
-  triggers: Trigger[];
+  /** The map's logic: what happens when. */
+  events: MapEvent[];
   nextId: number;
 }
 
@@ -524,8 +520,11 @@ export function createProject(o: NewProjectOptions): MapProject {
     models: [],
     sounds: [],
     customTypes: [],
+    borrowedSprites: [],
+    palette: null,
+    soundSet: [],
     effects: [],
-    triggers: [],
+    events: [],
     nextId: 1,
   };
 }

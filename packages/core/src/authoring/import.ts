@@ -70,8 +70,11 @@ export function projectFromMap(map: GameMap, o: ImportOptions): MapProject {
     models: [],
     sounds: [],
     customTypes: [],
+    borrowedSprites: [],
+    palette: null,
+    soundSet: [],
     effects: [],
-    triggers: [],
+    events: [],
     nextId: maxId + 1,
   };
 }
