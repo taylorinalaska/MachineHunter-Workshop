@@ -7,7 +7,8 @@ import { execFileSync } from 'node:child_process';
 import { transformSync } from 'esbuild';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const output = resolve(root, process.argv[2] || 'release/v0.1');
+const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+const output = resolve(root, process.argv[2] || `release/v${version}`);
 if (existsSync(output)) throw new Error(`Output already exists: ${output}. Choose a new output folder; existing releases are never overwritten.`);
 const deps = JSON.parse(readFileSync(join(root, 'scripts/release-deps.json')));
 const cache = join(root, 'build/release-deps');
@@ -32,11 +33,11 @@ if (!existsSync(lua) || digest(readFileSync(lua)) !== deps.lua.sha256) {
   copyFileSync(join(unpack, 'lua54.dll'), lua);
   if (digest(readFileSync(lua)) !== deps.lua.sha256) throw new Error('Lua DLL checksum mismatch');
 }
-execFileSync(process.execPath, [join(root, 'node_modules/vite/bin/vite.js'), 'build', '--config', 'apps/workshop/vite.config.ts', 'apps/workshop'], { cwd: root, stdio: 'inherit' });
+execFileSync(process.execPath, [join(root, 'node_modules/vite/bin/vite.js'), 'build', '--config', 'apps/studio/vite.config.ts', 'apps/studio'], { cwd: root, stdio: 'inherit' });
 execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', join(root, 'runtime/build.ps1'), '-NoInstall'], { cwd: root, stdio: 'inherit' });
 
 mkdirSync(output, { recursive: true });
-const name = 'MachineHunter-Workshop-v0.1';
+const name = `MachineHunter-Workshop-v${version}`;
 const binary = join(output, `${name}-windows-x64`);
 const source = join(output, `${name}-source`);
 function copy(from, to) { mkdirSync(dirname(to), { recursive: true }); copyFileSync(from, to); }
@@ -57,20 +58,21 @@ function sourceFiles(folder) {
     if (e.isDirectory()) sourceFiles(path); else files.push(path);
   }
 }
-for (const folder of ['apps/workshop/src','apps/workshop/server','apps/workshop/test','apps/workshop/public','packages/core/src','packages/core/test','runtime/src','runtime/sdk','runtime/patch','runtime/tests','mods','gamedata','licenses','docs/sdk']) sourceFiles(folder);
-for (const folder of ['scripts','apps/workshop','packages/core']) for (const e of readdirSync(join(root, folder), {withFileTypes:true})) if(e.isFile()) files.push(`${folder}/${e.name}`);
-const allowedRoots = /^(apps\/workshop\/(src|server|test|public)\/|packages\/core\/(src|test)\/|runtime\/(src|sdk|patch|tests)\/|mods\/|gamedata\/|licenses\/|docs\/sdk\/)/;
-const allowedFiles = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'THIRD-PARTY-NOTICES.md', 'Workshop.bat', 'Play.bat', 'Setup.bat', '.gitignore', '.gitattributes', 'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json', 'vitest.config.ts', 'runtime/build.ps1', 'docs/DEVELOPING.md', 'docs/MODDING.md', 'docs/ARCHITECTURE.md', 'docs/THIRD_PARTY.md']);
+for (const folder of ['apps/studio/src','apps/studio/server','apps/studio/test','apps/studio/public','packages/core/src','packages/core/test','runtime/src','runtime/sdk','runtime/patch','runtime/tests','mods','gamedata','licenses','docs/sdk','docs/images']) sourceFiles(folder);
+for (const folder of ['scripts','apps/studio','packages/core']) for (const e of readdirSync(join(root, folder), {withFileTypes:true})) if(e.isFile()) files.push(`${folder}/${e.name}`);
+const allowedRoots = /^(apps\/studio\/(src|server|test|public)\/|packages\/core\/(src|test)\/|runtime\/(src|sdk|patch|tests)\/|mods\/|gamedata\/|licenses\/|docs\/sdk\/|docs\/images\/)/;
+const allowedFiles = new Set(['README.md', 'LICENSE', 'CHANGELOG.md', 'THIRD-PARTY-NOTICES.md', 'Studio.bat', 'Play.bat', 'Setup.bat', '.gitignore', '.gitattributes', 'package.json', 'package-lock.json', 'tsconfig.json', 'tsconfig.base.json', 'vitest.config.ts', 'runtime/build.ps1', 'docs/DEVELOPING.md', 'docs/MODDING.md', 'docs/ARCHITECTURE.md', 'docs/DESIGN.md', 'docs/THIRD_PARTY.md']);
 for (const file of new Set([...files, ...allowedFiles])) {
   if (!existsSync(join(root, file))) continue;
-  const allowed = allowedRoots.test(file) || allowedFiles.has(file) || /^scripts\/(?!build-gamedata\.)[^/]+\.(mjs|ts|ps1|json)$/.test(file) || /^(apps\/workshop|packages\/core)\/[^/]+\.(json|ts|html)$/.test(file);
+  const allowed = allowedRoots.test(file) || allowedFiles.has(file) || /^scripts\/(?!build-gamedata\.)[^/]+\.(mjs|ts|ps1|json)$/.test(file) || /^(apps\/studio|packages\/core)\/[^/]+\.(json|ts|html)$/.test(file);
   if (allowed && !/(^|\/)\.env(?:\.|$)/i.test(file) && !/\.(exe|dll|a|lib|obj|pdb|mhproject|log|tsbuildinfo|pem|key)$/i.test(file)) copy(join(root, file), join(source, file));
 }
-for (const file of ['README.md', 'LICENSE', 'CHANGELOG.md', 'THIRD-PARTY-NOTICES.md', 'Workshop.bat', 'Play.bat', 'Setup.bat', 'scripts/setup-game.mjs', 'scripts/launch.mjs', 'runtime/patch/patches.json']) copy(join(root, file), join(binary, file));
-tree(join(root, 'apps/workshop/dist'), join(binary, 'apps/workshop/dist'));
-tree(join(root, 'apps/workshop/server'), join(binary, 'apps/workshop/server'));
+for (const file of ['README.md', 'LICENSE', 'CHANGELOG.md', 'THIRD-PARTY-NOTICES.md', 'Studio.bat', 'Play.bat', 'Setup.bat', 'scripts/setup-game.mjs', 'scripts/launch.mjs', 'runtime/patch/patches.json']) copy(join(root, file), join(binary, file));
+tree(join(root, 'apps/studio/dist'), join(binary, 'apps/studio/dist'));
+tree(join(root, 'apps/studio/server'), join(binary, 'apps/studio/server'));
 tree(join(root, 'licenses'), join(binary, 'licenses'));
-copy(join(root, 'docs/MODDING.md'), join(binary, 'docs/MODDING.md'));
+for (const file of ['MODDING.md', 'DEVELOPING.md', 'ARCHITECTURE.md', 'DESIGN.md']) copy(join(root, 'docs', file), join(binary, 'docs', file));
+tree(join(root, 'docs/images'), join(binary, 'docs/images'));
 tree(join(root, 'docs/sdk'), join(binary, 'docs/sdk'));
 copy(join(cache, 'node.exe'), join(binary, 'tools/node/node.exe'));
 copy(lua, join(binary, 'game/lua54.dll'));
@@ -84,7 +86,7 @@ for (const mod of readdirSync(join(root, 'mods'), { withFileTypes: true }).filte
   if (existsSync(dll)) copy(dll, join(binary, 'game/mods', mod.name, 'mod.dll'));
   if (existsSync(join(from, 'assets'))) tree(join(from, 'assets'), join(binary, 'game/mods', mod.name, 'assets'));
 }
-writeFileSync(join(binary, 'VERSION'), '0.1\n');
+writeFileSync(join(binary, 'VERSION'), `${version}\n`);
 function manifest(folder) {
   const result = {};
   function walk(base, relative = '') { for (const e of readdirSync(base, { withFileTypes: true })) { const p = relative ? `${relative}/${e.name}` : e.name; if (e.isDirectory()) walk(join(base, e.name), p); else result[p] = digest(readFileSync(join(base, e.name))); } }

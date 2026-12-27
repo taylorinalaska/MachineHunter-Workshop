@@ -25,7 +25,7 @@ build/
 .DS_Store
 Thumbs.db
 
-# Maps you save from the Workshop: your documents, not the toolkit's source.
+# Maps and prefabs you save from Studio: your documents, not the toolkit's source.
 # Ones made from retail levels contain retail level data.
 /projects/
 
@@ -42,3 +42,5 @@ Thumbs.db
 .env
 .env.*
 *.dmp
+# Points this copy at a game folder elsewhere on this PC (docs/DEVELOPING.md)
+/studio.config.json

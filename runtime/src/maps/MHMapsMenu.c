@@ -2213,6 +2213,8 @@ static void MH_CDECL maps_next_page(void)
 #define MH_DC_HASDEFID            0x534Bu
 #define MH_WM_COMMAND             0x0111u
 #define MH_IDOK                   1u
+#define MH_IDYES                  6u
+#define MH_IDNO                   7u
 #define MH_SMTO_ABORTIFHUNG       0x0002u
 
 typedef void * (MH_STDCALL *PFN_LoadLibraryA)(const char *);
@@ -2248,17 +2250,24 @@ int MH_STDCALL MHMapsAutostartRequested(void)
 }
 
 /* Runs beside the game's own thread: waits for the launcher dialog and
-   presses its default button, exactly as the Return key would. */
+   presses its default button, exactly as the Return key would. A new install
+   first asks "Do you wish to play movies?" in a Yes/No box; that is answered
+   Yes, and the wait goes on. */
 static mh_u32 MH_STDCALL autostart_launcher_thread(void *unused)
 {
     mh_u32 waited=0u, pid=g_get_current_process_id();
+    void *answered=0;
     (void)unused;
     while (waited<MH_AUTOSTART_DIALOG_MS) {
         void *dialog=0;
         while ((dialog=g_find_window_ex(0,dialog,"#32770",0))!=0) {
             mh_u32 owner=0u, reply=0u, id=MH_IDOK;
             g_get_window_thread_process_id(dialog,&owner);
-            if (owner!=pid || !g_is_window_visible(dialog)) continue;
+            if (owner!=pid || dialog==answered || !g_is_window_visible(dialog)) continue;
+            if (!g_get_dlg_item(dialog,(int)MH_IDOK) && g_get_dlg_item(dialog,(int)MH_IDYES) && g_get_dlg_item(dialog,(int)MH_IDNO)) {
+                if (g_post_message(dialog,MH_WM_COMMAND,MH_IDYES,(mh_i32)g_get_dlg_item(dialog,(int)MH_IDYES))) answered=dialog;
+                continue;
+            }
             if (g_send_message_timeout(dialog,MH_DM_GETDEFID,0u,0,MH_SMTO_ABORTIFHUNG,1000u,&reply) && (reply>>16)==MH_DC_HASDEFID)
                 id=reply&0xffffu;
             g_post_message(dialog,MH_WM_COMMAND,id,(mh_i32)g_get_dlg_item(dialog,(int)id));

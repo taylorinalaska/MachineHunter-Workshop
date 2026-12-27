@@ -15,7 +15,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Archive, BRIEFING_IMAGE_HEIGHT, BRIEFING_IMAGE_WIDTH, PATH_LOOP, PeImage, buildMhproject, buildPropDefinition, cellIndex, createLayer, createProject, decodeBmp, decodeTerrainBank, encodeBmp, modManifest, nearestIndex, readBriefings, readLevelTable } from '../packages/core/src/index.ts';
-import { addEntity, addOverlayProp, addWalls, brushLight, buildRoom, createModel, createPath, linkTeleporter, placeBlock, placeRamp, setBehavior, setFloor, wallRun } from '../apps/workshop/src/editor/ops.ts';
+import { addEntity, addOverlayProp, addWalls, brushLight, buildRoom, createModel, createPath, linkTeleporter, placeBlock, placeRamp, setBehavior, setFloor, wallRun } from '../apps/studio/src/engine/map/ops.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const archivePath = join(root, 'game', 'DATA', 'DATA.ARC');

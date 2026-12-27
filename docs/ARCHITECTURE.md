@@ -6,7 +6,7 @@
    │ game/DATA/DATA.ARC           │──read──▶ packages/core      formats · compiler · pkg │
    │ retail/MACHHUNT_ORIGINAL.EXE │──read──▶        ▲                                     │
    └──────────────────────────────┘        │        │ imported as source                 │
-                                           │ apps/workshop      UI + local file server   │
+                                           │ apps/studio        UI + local file server   │
    ┌──────────────────────────────┐        │        │                                     │
    │ game/mods/<id>/maps/*.mhproject ◀─────┼────────┘ "Play" writes a package             │
    │ game/MHRuntime.dll           │◀─build─│ runtime/           C sources of the DLL      │
@@ -49,17 +49,19 @@ A project keeps what the author did, not what the engine wants:
 
 `ProjectComposer` decides which cell each wall belongs to, builds one definition per distinct combination (`compose.ts`), and de-duplicates. Shapes that need a cut texture (triangular floor halves, the sloped sides of ramps) get a generated tile appended to the map's terrain bank. `writeMap` then lays the file out from scratch. `buildMhproject` wraps the compiled level together with the editable project in one `.mhproject`.
 
-## apps/workshop
+## apps/studio
 
-React for the panels, three.js for the viewport, zustand for state.
+React for the panels, three.js for the viewport, zustand for state. [DESIGN.md](DESIGN.md) covers how the editor itself is organized.
 
 | Folder | Contents |
 | --- | --- |
-| `server/` | `api.mjs`, the only code that touches the disk (loopback only, same-origin only, path-jailed to `game/`, `retail/`, `projects/`, plus `.mhproject` files the user picks in the Windows Open and Save As dialogs, handled by `files.mjs` with the recent list and autosaves), and `serve.mjs`, the stand-alone server. The Vite dev server mounts the same API. |
-| `src/game/` | `GameData`: the loaded archive and executable with caches; the game font; the API client. |
-| `src/state/` | `app.ts` (screen, toasts, game data) and `editor.ts` (the open project, tools, undo). |
-| `src/editor/` | `mapview.ts` (viewport), `terrain-material.ts` (indexed-color shader), `layer-mesh.ts`, `ops.ts` (pure editing operations), `tools.ts` (pointer input to edits). |
-| `src/panels/`, `src/screens/` | The UI. |
+| `server/` | `api.mjs`, the only code that touches the disk (loopback only, same-origin only, path-jailed to `game/`, `retail/`, `projects/`, plus `.mhproject` files the user picks in the Windows Open and Save As dialogs, handled by `files.mjs` with the recent list and autosaves), `game-root.mjs`, which finds the game folder, and `serve.mjs`, the stand-alone server. The Vite dev server mounts the same API. |
+| `src/engine/game/` | `GameData`: the loaded archive and executable with caches; the game font; the API client. |
+| `src/engine/map/` | `mapview.ts` (viewport), `terrain-material.ts` (indexed-color shader), `layer-mesh.ts`, `ops.ts` (pure editing operations), `tools.ts` (pointer input to edits). |
+| `src/platform/`, `src/shell/` | Commands, shortcuts, dialogs and layout; the window around the documents. |
+| `src/workspace/` | Document tabs and compile checks. |
+| `src/state/` | `app.ts` (tabs, toasts, game data) and `editor.ts` (the open project, tools, undo). |
+| `src/features/`, `src/panels/`, `src/screens/` | The UI. |
 
 The project object is mutated in place because it holds large typed arrays; a `revision` counter tells views to refresh, and whole-project snapshots give undo.
 

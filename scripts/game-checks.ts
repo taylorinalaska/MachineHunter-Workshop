@@ -66,8 +66,8 @@ import {
   sourceColor,
 } from '../packages/core/src/index.ts';
 import type { DoorStyle, PropPart, RampDirection } from '../packages/core/src/index.ts';
-import { PROP_PRESETS, presetParts } from '../apps/workshop/src/editor/prop-presets.ts';
-import { addEntity, addWalls, buildRoom, createModel, createPath, cutFloorCorner, eraseCell, importProp, linkTeleporter, placeBlock, placeRamp, rampFootprint, removeWalls, setBehavior, setFloor, setProp, wallRun, zonePoints } from '../apps/workshop/src/editor/ops.ts';
+import { PROP_PRESETS, presetParts } from '../apps/studio/src/engine/map/prop-presets.ts';
+import { addEntity, addWalls, buildRoom, createModel, createPath, cutFloorCorner, eraseCell, importProp, linkTeleporter, placeBlock, placeRamp, rampFootprint, removeWalls, setBehavior, setFloor, setProp, wallRun, zonePoints } from '../apps/studio/src/engine/map/ops.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const out = resolve(process.argv[2] ?? join(root, 'build', 'game-checks'));

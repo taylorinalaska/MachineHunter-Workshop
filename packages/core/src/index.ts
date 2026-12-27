@@ -25,3 +25,4 @@ export * from './authoring/import.ts';
 export * from './pkg/zip.ts';
 export * from './pkg/mhproject.ts';
 export * from './pkg/mods.ts';
+export * from './authoring/fragment.ts';

@@ -1,17 +1,17 @@
 {
   "name": "machine-hunter-workshop",
   "private": true,
-  "version": "0.1.0",
-  "description": "Modding toolkit, map builder and runtime for the 1997 PC release of Machine Hunter.",
+  "version": "0.2.0",
+  "description": "Map editor, modding toolkit and runtime for the 1997 PC release of Machine Hunter.",
   "type": "module",
   "workspaces": [
     "packages/*",
     "apps/*"
   ],
   "scripts": {
-    "dev": "npm run dev --workspace @mh/workshop",
-    "build": "npm run build --workspace @mh/workshop",
-    "start": "node apps/workshop/server/serve.mjs",
+    "dev": "npm run dev --workspace @mh/studio",
+    "build": "npm run build --workspace @mh/studio",
+    "start": "node apps/studio/server/serve.mjs",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -b",

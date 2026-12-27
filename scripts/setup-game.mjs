@@ -23,7 +23,7 @@ export function setupGame(source, base = root) {
   const original = ['MACHHUNT.EXE', 'MACHHUNT_ORIGINAL.EXE'].map((p) => join(source, p)).find(existsSync);
   if (!original) throw new Error('Choose the game folder containing the original MACHHUNT.EXE, DATA and MOVIES folders.');
   const spec = specFor(base);
-  if (hash(original) !== spec.original_sha256) throw new Error(`Unsupported executable. v0.1 requires the unmodified 699,904-byte Windows retail MACHHUNT.EXE.\nExpected SHA-256: ${spec.original_sha256}\nYour original installation has not been changed.`);
+  if (hash(original) !== spec.original_sha256) throw new Error(`Unsupported executable. The Workshop requires the unmodified 699,904-byte Windows retail MACHHUNT.EXE.\nExpected SHA-256: ${spec.original_sha256}\nYour original installation has not been changed.`);
   for (const file of required) if (!existsSync(join(source, file)) || statSync(join(source, file)).size === 0) throw new Error(`${file} is missing from the selected game folder. Copy it from your own game disc/installation first.`);
   for (const file of ['MHRuntime.dll', 'lua54.dll']) if (!existsSync(join(base, 'game', file))) throw new Error(`The Workshop download is incomplete: game/${file} is missing. Extract the complete release ZIP, or follow docs/DEVELOPING.md to build from source.`);
   // Validate before copying; import no profiles, save games, settings or mods.
@@ -35,7 +35,7 @@ export function setupGame(source, base = root) {
   const args = existsSync(compiled) ? [compiled] : [join(base, 'node_modules/tsx/dist/cli.mjs'), join(base, 'scripts/patch-exe.ts')];
   execFileSync(process.execPath, args, { cwd: base, stdio: 'inherit', windowsHide: true });
   checkGame(base);
-  console.log('\nSetup complete. Open Workshop.bat to edit maps, or Play.bat to play.');
+  console.log('\nSetup complete. Open Studio.bat to edit maps, or Play.bat to play.');
 }
 
 export function chooseGameFolder() {
